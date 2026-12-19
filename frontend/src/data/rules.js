@@ -1,6 +1,7 @@
-export const EVENT_STATES = ['Open', 'Closed', 'Upcoming']
+export const EVENT_STATES = ['Open', 'Closed', 'Upcoming', 'Cancelled']
 
 export function eventState(event, clock) {
+  if (event.cancelledAt) return 'Cancelled'
   if (!event.published) return 'Draft'
   if (clock < event.opening) return 'Upcoming'
   if (clock < event.closing) return 'Open'
@@ -26,7 +27,7 @@ export function getCatalog(events, festival, filters) {
   } else if (filters.sortBy === 'closing') {
     filtered.sort((a, b) => a.closing.localeCompare(b.closing) * (direction === 'desc' ? -1 : 1) || compareCode(a, b))
   } else {
-    const stateOrder = { Open: 0, Closed: 1, Upcoming: 2 }
+    const stateOrder = { Open: 0, Closed: 1, Upcoming: 2, Cancelled: 3, Draft: 4 }
     filtered.sort((a, b) => stateOrder[eventState(a, festival.clock)] - stateOrder[eventState(b, festival.clock)] || a.closing.localeCompare(b.closing) || compareCode(a, b))
   }
   return filtered
@@ -74,4 +75,20 @@ export function validateEvent(event, festival, events, editingId = null) {
   const windowError = isValidWindow(event, festival.firstDate)
   if (windowError) return windowError
   return validateWorkshopLimit(event, events, editingId)
+}
+
+export function formatInstant(value) {
+  if (!value) return '—'
+  return new Intl.DateTimeFormat('en-PK', {
+    timeZone: 'Asia/Karachi', day: 'numeric', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: true,
+  }).format(new Date(value))
+}
+
+export const ENTRY_STATUS_LABELS = {
+  confirmed: 'Confirmed',
+  waiting: 'Waiting list',
+  withdrawn: 'Withdrawn',
+  expired: 'Expired',
+  'not-entered': 'Not entered',
 }

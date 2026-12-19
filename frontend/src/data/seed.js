@@ -2,7 +2,7 @@ export const seedState = {
   festival: {
     title: 'University Technology Festival',
     firstDate: '2027-04-20',
-    clock: '2027-04-13T00:00',
+    clock: '2027-04-14T10:00',
     datesLocked: true,
     profileId: 'P20',
   },
@@ -11,6 +11,8 @@ export const seedState = {
     { id: 'u-org-1', name: 'Hamza Siddiqui', email: 'hamza@utf.edu.pk', password: 'festival123', role: 'Organizer', university: 'National University of Sciences', division: '' },
     { id: 'u-org-2', name: 'Sana Malik', email: 'sana@utf.edu.pk', password: 'festival123', role: 'Organizer', university: 'Lahore Institute of Technology', division: '' },
     { id: 'u-judge', name: 'Dr. Omar Farooq', email: 'judge@utf.edu.pk', password: 'festival123', role: 'Judge', university: 'University Technology Festival', division: '' },
+    { id: 'u-judge-2', name: 'Dr. Sara Iqbal', email: 'judge2@utf.edu.pk', password: 'festival123', role: 'Judge', university: 'University Technology Festival', division: '' },
+    { id: 'u-judge-3', name: 'Prof. Bilal Ahmed', email: 'judge3@utf.edu.pk', password: 'festival123', role: 'Judge', university: 'University Technology Festival', division: '' },
     { id: 'u-participant', name: 'Maham Ali', email: 'maham@student.edu.pk', password: 'festival123', role: 'Participant', university: 'University of Lahore', division: 'B' },
   ],
   events: [
@@ -25,5 +27,9 @@ export const seedState = {
     { id: 'e-009', code: 'MOB220', title: 'Mobile Product Jam', description: 'A short team sprint to prototype a mobile product concept and communicate its value with a working interaction.', format: 'Competition', capacity: 18, fee: 1000, opening: '2027-04-18T09:00', closing: '2027-04-19T17:00', ownerId: 'u-org-2', published: true },
     { id: 'e-010', code: 'DSN099', title: 'Prototype Clinic', description: 'Draft event for the organizer workspace. This record is not visible in public listings.', format: 'Workshop', capacity: 10, fee: 1000, opening: '2027-04-18T10:00', closing: '2027-04-19T16:00', ownerId: 'u-org-1', published: false },
   ],
-  registrations: [],
+  teams: [],
+  invitations: [],
+  entries: [],
+  notices: [],
+  entrySequence: 0,
 }

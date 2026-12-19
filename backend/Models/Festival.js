@@ -1,3 +1,4 @@
+
 const mongoose = require('mongoose')
 
 const festivalSchema = new mongoose.Schema({
@@ -7,10 +8,12 @@ const festivalSchema = new mongoose.Schema({
   clock: { type: String, required: true },
   datesLocked: { type: Boolean, default: false },
   policyRevision: { type: Number, default: 0 },
+  entrySequence: { type: Number, default: 0 },
 }, { timestamps: true, toJSON: { transform: (_doc, ret) => {
   delete ret._id
   delete ret.__v
   delete ret.policyRevision
+  delete ret.entrySequence
   return ret
 } } })
 

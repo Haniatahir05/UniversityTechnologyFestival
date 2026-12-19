@@ -339,9 +339,16 @@ async function acceptInvitation(req, res, next) {
           _id: team._id,
           lockedByRegistrationId: null,
           'members.userId': { $ne: req.user.id },
+          memberIds: { $ne: req.user.id },
           $expr: { $lt: [{ $size: '$members' }, 5] },
         },
-        { $push: { members: { userId: req.user.id, acceptedAt } }, $inc: { revision: 1 } },
+        {
+          $push: {
+            members: { userId: req.user.id, acceptedAt },
+            memberIds: req.user.id,
+          },
+          $inc: { revision: 1 },
+        },
         { new: true, session, runValidators: true }
       )
       if (!updatedTeam) throw httpError(409, 'The team is locked, full, or has changed.')
@@ -483,8 +490,15 @@ async function leaveTeam(req, res, next) {
           lockedByRegistrationId: null,
           captainId: { $ne: req.user.id },
           'members.userId': req.user.id,
+          memberIds: req.user.id,
         },
-        { $pull: { members: { userId: req.user.id } }, $inc: { revision: 1 } },
+        {
+          $pull: {
+            members: { userId: req.user.id },
+            memberIds: req.user.id,
+          },
+          $inc: { revision: 1 },
+        },
         { session }
       )
       if (update.matchedCount !== 1) throw httpError(409, 'The team changed before membership could be updated.')

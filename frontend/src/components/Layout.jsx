@@ -6,12 +6,21 @@ import { formatDateTime } from '../data/rules'
 const baseLinks = [
   { label: 'Home', to: '/' },
   { label: 'Events', to: '/events' },
+  { label: 'Program', to: '/program' },
+  { label: 'Results', to: '/results' },
 ]
 
 function linksForRole(role) {
-  if (role === 'Participant') return [...baseLinks, { label: 'Participant Dashboard', to: '/participant-dashboard' }, { label: 'My Profile', to: '/my-profile' }]
+  if (role === 'Participant') return [...baseLinks,
+    { label: 'Dashboard', to: '/participant-dashboard' },
+    { label: 'Invitations', to: '/invitations' },
+    { label: 'My Entries', to: '/my-entries' },
+    { label: 'My Schedule', to: '/my-schedule' },
+    { label: 'Notices', to: '/notices', badge: 'unread' },
+    { label: 'My Profile', to: '/my-profile' }]
   if (role === 'Organizer') return [...baseLinks, { label: 'Organizer Dashboard', to: '/organizer-dashboard' }, { label: 'Manage Events', to: '/manage-events' }]
-  if (role === 'Admin') return [...baseLinks, { label: 'Admin Dashboard', to: '/admin-dashboard' }, { label: 'Users', to: '/users' }]
+  if (role === 'Admin') return [...baseLinks, { label: 'Admin Dashboard', to: '/admin-dashboard' }, { label: 'Venues', to: '/admin/venues' }, { label: 'Payments', to: '/admin/payments' }, { label: 'Appeals', to: '/admin/appeals' }, { label: 'Reports', to: '/admin/reports' }, { label: 'Users', to: '/users' }]
+  if (role === 'Judge') return [...baseLinks, { label: 'Judging', to: '/judging' }]
   return baseLinks
 }
 
@@ -36,9 +45,10 @@ export function AppLayout() {
             <span className="brand-mark">UTF</span>
             <span className="brand-copy"><strong>University Technology Festival</strong><small>Ideas into impact · {data.festival.profileId}</small></span>
           </Link>
+          {user?.role === 'Participant' && <NavLink to="/my-teams" className={({ isActive }) => isActive ? 'nav-link nav-teams active' : 'nav-link nav-teams'}>My Teams</NavLink>}
           <button className="menu-toggle" type="button" aria-expanded={menuOpen} onClick={() => setMenuOpen((open) => !open)}>{menuOpen ? 'Close' : 'Menu'}</button>
           <nav className={`primary-nav ${menuOpen ? 'is-open' : ''}`} aria-label="Main navigation">
-            {links.map((link) => <NavLink key={link.to} to={link.to} end={link.to === '/'} onClick={() => setMenuOpen(false)} className={({ isActive }) => isActive ? 'nav-link active' : 'nav-link'}>{link.label}</NavLink>)}
+            {links.map((link) => <NavLink key={link.to} to={link.to} end={link.to === '/'} onClick={() => setMenuOpen(false)} className={({ isActive }) => isActive ? 'nav-link active' : 'nav-link'}>{link.label}{link.badge === 'unread' && data.unreadCount > 0 && <span className="nav-badge" aria-label={`${data.unreadCount} unread notices`}>{data.unreadCount}</span>}</NavLink>)}
             {!user && <><NavLink to="/register" onClick={() => setMenuOpen(false)} className={({ isActive }) => isActive ? 'nav-link active' : 'nav-link'}>Register</NavLink><NavLink to="/sign-in" onClick={() => setMenuOpen(false)} className={({ isActive }) => isActive ? 'nav-link active' : 'nav-link'}>Sign In</NavLink></>}
           </nav>
           <div className="account-area">

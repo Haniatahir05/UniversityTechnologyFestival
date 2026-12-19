@@ -1,6 +1,20 @@
 const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:3000/api').replace(/\/$/, '')
 const TOKEN_KEY = 'utf-festival-access-token-v1'
 const SESSION_KEY = 'utf-festival-api-session-v1'
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+function createIdempotencyKey() {
+  const browserCrypto = globalThis.crypto
+  if (browserCrypto && typeof browserCrypto.randomUUID === 'function') {
+    return browserCrypto.randomUUID()
+  }
+  if (browserCrypto && typeof browserCrypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    browserCrypto.getRandomValues(bytes)
+    return `utf-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`
+  }
+  return `utf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+}
 
 function readToken() {
   try { return localStorage.getItem(TOKEN_KEY) || '' }
@@ -31,26 +45,42 @@ function storeUserId(userId) {
 }
 
 async function request(path, { method = 'GET', body, authenticated = true } = {}) {
+  const normalizedMethod = method.toUpperCase()
   const headers = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const token = authenticated ? readToken() : ''
   if (token) headers.Authorization = `Bearer ${token}`
+  // One action/request gets one key. If the connection drops after the server
+  // commits the mutation, the bounded retry replays that same outcome instead
+  // of creating a second payment, allocation, notification, or other effect.
+  const idempotencyKey = SAFE_METHODS.has(normalizedMethod) ? '' : createIdempotencyKey()
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey
+  const serializedBody = body === undefined ? undefined : JSON.stringify(body)
 
   let response
-  try {
-    response = await fetch(`${API_BASE}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    })
-  } catch {
-    throw new Error(`Could not reach the festival API at ${API_BASE}. Check that the backend is running and VITE_API_URL is correct.`)
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      response = await fetch(`${API_BASE}${path}`, {
+        method: normalizedMethod,
+        headers,
+        body: serializedBody,
+      })
+      break
+    } catch (error) {
+      if (attempt === 1) {
+        throw new Error(`Could not reach the festival API at ${API_BASE}. Check that the backend is running and VITE_API_URL is correct.`, { cause: error })
+      }
+    }
   }
 
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) {
     const error = new Error(payload.message || `The festival API returned ${response.status}.`)
     error.status = response.status
+    if (payload.conflicts) error.conflicts = payload.conflicts
+    if ('currentAllocation' in payload) error.currentAllocation = payload.currentAllocation
+    if ('allocationVersion' in payload) error.allocationVersion = payload.allocationVersion
+    if ('currentRankingVersion' in payload) error.currentRankingVersion = payload.currentRankingVersion
     throw error
   }
   return payload
@@ -68,6 +98,16 @@ function normalizeEvent(event) {
     capacity: Number(event.capacity),
     fee: Number(event.fee),
     registeredCount: Number(event.registeredCount || 0),
+    occupancy: Number(event.occupancy ?? event.registeredCount ?? 0),
+    vacancies: Number(event.vacancies ?? Math.max(0, Number(event.capacity) - Number(event.registeredCount || 0))),
+    queueSize: Number(event.queueSize || 0),
+    allocation: event.allocation || null,
+    allocationVersion: Number(event.allocationVersion || 0),
+    judgeIds: (event.judgeIds || []).map(String),
+    attendanceOpenedAt: event.attendanceOpenedAt || null,
+    attendanceFinalAt: event.attendanceFinalAt || null,
+    cancelledAt: event.cancelledAt || null,
+    firstResultsPublishedAt: event.firstResultsPublishedAt || null,
   }
 }
 
@@ -75,12 +115,6 @@ async function readAllEventPages(path) {
   const first = await request(`${path}${path.includes('?') ? '&' : '?'}page=1`)
   const pages = await Promise.all(Array.from({ length: Math.max(0, first.totalPages - 1) }, (_, index) => request(`${path}${path.includes('?') ? '&' : '?'}page=${index + 2}`)))
   return [...(first.events || []), ...pages.flatMap((page) => page.events || [])]
-}
-
-async function readAllNotifications() {
-  const first = await request('/notifications?page=1&pageSize=100')
-  const pages = await Promise.all(Array.from({ length: Math.max(0, first.totalPages - 1) }, (_, index) => request(`/notifications?page=${index + 2}&pageSize=100`)))
-  return { ...first, notifications: [...(first.notifications || []), ...pages.flatMap((page) => page.notifications || [])] }
 }
 
 function withOrganizerUsers(events, users) {
@@ -143,56 +177,48 @@ export const apiFestivalService = {
       users = withOrganizerUsers(events, users)
     }
 
-    let registrations = []
     let teams = []
-    let invitations = []
-    let notifications = []
-    let unreadNotificationCount = 0
+    let invitationsReceived = []
+    let invitationsSent = []
+    let entries = []
+    let notices = []
+    let unreadCount = 0
+    let allowance = { confirmedCount: 0, remainingAllowance: 4, allowanceLimit: 4 }
     if (currentUser?.role === 'Participant') {
-      const [registrationResponse, teamResponse, invitationResponse, notificationResponse, unreadCountResponse] = await Promise.all([
-        request('/registrations/mine'),
-        request('/teams/mine'),
-        request('/teams/invitations/mine'),
-        readAllNotifications(),
-        request('/notifications/unread-count'),
+      const [teamList, received, sent, myEntries, myNotices] = await Promise.all([
+        request('/teams/task3/mine'),
+        request('/invitations/received'),
+        request('/invitations/sent'),
+        request('/entries/mine'),
+        request('/notices/mine'),
       ])
-      registrations = (registrationResponse.registrations || []).map((item) => ({
-        ...item,
-        id: String(item.id),
-        userId: currentUser.id,
-        eventId: String(item.eventId),
-        teamId: item.teamId ? String(item.teamId) : null,
-      }))
-      teams = (teamResponse.teams || []).map((team) => {
-        const captain = team.captain || null
-        const event = team.event || null
-        return {
-          ...team,
-          id: String(team.id),
-          eventId: String(event?._id || event?.id || ''),
-          eventCode: team.eventCode || event?.code || '',
-          captainId: String(captain?._id || captain?.id || captain || ''),
-          captain: typeof captain === 'object' ? captain : null,
-          event,
-          members: (team.members || []).map((member) => ({
-            ...member,
-            userId: String(member.userId?._id || member.userId?.id || member.userId),
-            user: typeof member.userId === 'object' ? member.userId : null,
-          })),
-          pendingInvitations: [],
-        }
-      })
-      teams = await Promise.all(teams.map(async (team) => {
-        if (team.captainId !== currentUser.id) return team
-        const response = await request(`/teams/${encodeURIComponent(team.id)}/invitations`)
-        return { ...team, pendingInvitations: response.invitations || [] }
-      }))
-      invitations = invitationResponse.invitations || []
-      notifications = notificationResponse.notifications || []
-      unreadNotificationCount = Number(unreadCountResponse.unreadCount ?? notificationResponse.unreadCount ?? 0)
+      teams = teamList.teams || []
+      invitationsReceived = received.invitations || []
+      invitationsSent = sent.invitations || []
+      entries = myEntries.entries || []
+      notices = myNotices.notices || []
+      unreadCount = myNotices.unreadCount || 0
+      allowance = {
+        confirmedCount: myEntries.confirmedCount || 0,
+        remainingAllowance: myEntries.remainingAllowance ?? 4,
+        allowanceLimit: myEntries.allowanceLimit || 4,
+      }
     }
 
-    return { festival, users, events, registrations, teams, invitations, notifications, unreadNotificationCount, sessionUserId: currentUser?.id || '' }
+    const { venues } = await request('/venues', { authenticated: false })
+    let judgeCompetitions = []
+    if (currentUser?.role === 'Judge') {
+      const response = await request('/judge/competitions')
+      judgeCompetitions = response.competitions || []
+    }
+
+    return {
+      festival, users, events, teams, invitationsReceived, invitationsSent,
+      entries, notices, unreadCount, allowance,
+      venues: venues || [],
+      judgeCompetitions,
+      sessionUserId: currentUser?.id || '',
+    }
   },
 
   async signIn(_data, email, password) {
@@ -244,10 +270,6 @@ export const apiFestivalService = {
     return this.loadState()
   },
 
-  async getOwnedEventRegistrations(_data, _user, eventCode) {
-    return request(`/events/mine/${encodeURIComponent(eventCode)}/registrations`)
-  },
-
   async saveFestival(_data, _user, values) {
     await request('/festival', { method: 'PUT', body: { ...values, clock: _data.festival.clock } })
     return this.loadState()
@@ -264,52 +286,234 @@ export const apiFestivalService = {
     return this.loadState()
   },
 
-  async registerForEvent(data, _user, eventId) {
-    const event = data.events.find((item) => item.id === eventId)
-    if (!event) throw new Error('Event not found in the current programme. Refresh and try again.')
-    return request(`/registrations/${encodeURIComponent(event.code)}`, { method: 'POST' })
+  async formTeam(_data, _user, eventCode, name) {
+    await request('/teams', { method: 'POST', body: { eventCode, name } })
+    return this.loadState()
   },
 
-  async registerTeamForCompetition(_data, _user, eventCode, teamId) {
-    return request(`/registrations/${encodeURIComponent(eventCode)}/team/${encodeURIComponent(teamId)}`, { method: 'POST' })
+  async inviteToTeam(_data, _user, teamId, email) {
+    await request(`/teams/${encodeURIComponent(teamId)}/invitations`, { method: 'POST', body: { email } })
+    return this.loadState()
   },
 
-  async createTeam(_data, _user, eventCode) {
-    return request(`/teams/events/${encodeURIComponent(eventCode)}`, { method: 'POST' })
-  },
-
-  async transferCaptaincy(_data, _user, teamId, memberId) {
-    return request(`/teams/${encodeURIComponent(teamId)}/captain`, { method: 'PATCH', body: { memberId } })
-  },
-
-  async leaveTeam(_data, _user, teamId) {
-    return request(`/teams/${encodeURIComponent(teamId)}/members/me`, { method: 'DELETE' })
-  },
-
-  async sendTeamInvitation(_data, _user, teamId, email) {
-    return request(`/teams/${encodeURIComponent(teamId)}/invitations`, { method: 'POST', body: { email } })
-  },
-
-  async revokeTeamInvitation(_data, _user, teamId, invitationId) {
-    return request(`/teams/${encodeURIComponent(teamId)}/invitations/${encodeURIComponent(invitationId)}/revoke`, { method: 'PATCH' })
+  async revokeInvitation(_data, _user, invitationId) {
+    await request(`/invitations/${encodeURIComponent(invitationId)}/revoke`, { method: 'POST' })
+    return this.loadState()
   },
 
   async acceptInvitation(_data, _user, invitationId) {
-    return request(`/teams/invitations/${encodeURIComponent(invitationId)}/accept`, { method: 'POST' })
+    await request(`/invitations/${encodeURIComponent(invitationId)}/accept`, { method: 'POST' })
+    return this.loadState()
   },
 
   async declineInvitation(_data, _user, invitationId) {
-    return request(`/teams/invitations/${encodeURIComponent(invitationId)}/decline`, { method: 'POST' })
+    await request(`/invitations/${encodeURIComponent(invitationId)}/decline`, { method: 'POST' })
+    return this.loadState()
   },
 
-  async withdrawRegistration(_data, _user, registrationId, reason) {
-    return request(`/registrations/${encodeURIComponent(registrationId)}/withdraw`, {
-      method: 'PATCH',
-      body: reason === undefined ? {} : { reason },
+  async leaveTeam(_data, _user, teamId) {
+    await request(`/teams/${encodeURIComponent(teamId)}/leave`, { method: 'POST' })
+    return this.loadState()
+  },
+
+  async transferCaptaincy(_data, _user, teamId, memberId) {
+    await request(`/teams/${encodeURIComponent(teamId)}/transfer-captaincy`, { method: 'POST', body: { memberId } })
+    return this.loadState()
+  },
+
+  async requestWorkshopEntry(data, _user, eventId) {
+    const event = data.events.find((item) => item.id === eventId)
+    if (!event) throw new Error('Event not found in the current programme. Refresh and try again.')
+    await request(`/entries/workshop/${encodeURIComponent(event.code)}`, { method: 'POST' })
+    return this.loadState()
+  },
+
+  async enterTeam(_data, _user, teamId) {
+    await request(`/teams/${encodeURIComponent(teamId)}/enter`, { method: 'POST' })
+    return this.loadState()
+  },
+
+  async withdrawEntry(_data, _user, entryId, reason = '') {
+    await request(`/entries/${encodeURIComponent(entryId)}/withdraw`, { method: 'POST', body: { reason } })
+    return this.loadState()
+  },
+
+  async markNoticeRead(_data, _user, noticeId) {
+    await request(`/notices/${encodeURIComponent(noticeId)}/read`, { method: 'POST' })
+    return this.loadState()
+  },
+
+  async loadClaims(_data, _user, eventCode) {
+    return request(`/events/${encodeURIComponent(eventCode)}/claims`)
+  },
+  async createVenue(_data, _user, values) {
+    await request('/venues', { method: 'POST', body: values })
+    return this.loadState()
+  },
+
+  async updateVenue(_data, _user, venueId, values) {
+    await request(`/venues/${venueId}`, { method: 'PUT', body: values })
+    return this.loadState()
+  },
+
+  async loadProgram() {
+    return request('/events/program', { authenticated: false })
+  },
+
+  async loadAllocation(_data, _user, eventCode) {
+    return request(`/events/${encodeURIComponent(eventCode)}/allocation`)
+  },
+
+  async allocateEvent(_data, _user, eventCode, values) {
+    const response = await request(`/events/${encodeURIComponent(eventCode)}/allocation`, {
+      method: 'POST',
+      body: values,
     })
+    return {
+      data: await this.loadState(),
+      allocation: response.allocation,
+      allocationVersion: response.allocationVersion,
+    }
   },
 
-  async markNotificationRead(_data, _user, notificationId) {
-    return request(`/notifications/${encodeURIComponent(notificationId)}/read`, { method: 'PATCH' })
+  async loadJudges() {
+    return request('/users/judges')
   },
+
+  async assignJudges(_data, _user, eventCode, judgeIds) {
+    await request(`/events/${encodeURIComponent(eventCode)}/judges`, {
+      method: 'PUT',
+      body: { judgeIds },
+    })
+    return this.loadState()
+  },
+
+  async loadAttendance(_data, _user, eventCode) {
+    return request(`/events/${encodeURIComponent(eventCode)}/attendance`)
+  },
+
+  async openAttendance(_data, _user, eventCode) {
+    const attendance = await request(`/events/${encodeURIComponent(eventCode)}/attendance/open`, { method: 'POST' })
+    return { data: await this.loadState(), attendance }
+  },
+
+  async saveAttendance(_data, _user, eventCode, decisions) {
+    const attendance = await request(`/events/${encodeURIComponent(eventCode)}/attendance`, {
+      method: 'PUT',
+      body: { decisions },
+    })
+    return { data: await this.loadState(), attendance }
+  },
+
+  async finaliseAttendance(_data, _user, eventCode) {
+    const attendance = await request(`/events/${encodeURIComponent(eventCode)}/attendance/finalise`, { method: 'POST' })
+    return { data: await this.loadState(), attendance }
+  },
+
+  async submitPayment(_data, _user, entryId, reference) {
+    await request(`/entries/${encodeURIComponent(entryId)}/payments`, {
+      method: 'POST',
+      body: { reference },
+    })
+    return this.loadState()
+  },
+
+  async loadPayments(_data, _user, filters = {}) {
+    const query = new URLSearchParams()
+    if (filters.status) query.set('status', filters.status)
+    if (filters.eventCode) query.set('eventCode', filters.eventCode)
+    return request(`/admin/payments${query.toString() ? `?${query}` : ''}`)
+  },
+
+  async decidePayment(_data, _user, paymentId, decision, reason = '') {
+    await request(`/admin/payments/${encodeURIComponent(paymentId)}/${decision === 'verified' ? 'verify' : 'reject'}`, {
+      method: 'POST',
+      body: decision === 'rejected' ? { reason } : {},
+    })
+    return this.loadState()
+  },
+
+  async payRefundInstallment(_data, _user, entryId, transactionId, amount) {
+    await request(`/admin/entries/${encodeURIComponent(entryId)}/refund-installments`, {
+      method: 'POST',
+      body: { transactionId, amount: Number(amount) },
+    })
+    return this.loadState()
+  },
+
+  async statementLookup(_data, _user, query) {
+    const params = new URLSearchParams()
+    if (query.entryId) params.set('entryId', query.entryId)
+    if (query.reference) params.set('reference', query.reference)
+    return request(`/admin/statement?${params}`)
+  },
+
+  async financialReport(_data, _user, filters = {}) {
+    const query = new URLSearchParams()
+    if (filters.organizerId) query.set('organizerId', filters.organizerId)
+    if (filters.eventCode) query.set('eventCode', filters.eventCode)
+    return request(`/admin/reports${query.toString() ? `?${query}` : ''}`)
+  },
+
+  async cancelEvent(_data, _user, eventCode) {
+    await request(`/events/${encodeURIComponent(eventCode)}/cancel`, { method: 'POST' })
+    return this.loadState()
+  },
+
+  async auditTrace(_data, _user, filters = {}) {
+    const query = new URLSearchParams()
+    if (filters.eventCode) query.set('eventCode', filters.eventCode)
+    if (filters.category) query.set('category', filters.category)
+    return request(`/admin/audit${query.toString() ? `?${query}` : ''}`)
+  },
+
+  async saveDraft(_data, _user, eventCode, entryId, scores) {
+    await request(`/judge/competitions/${encodeURIComponent(eventCode)}/entries/${encodeURIComponent(entryId)}/draft`, {
+      method: 'PUT',
+      body: { scores },
+    })
+    return this.loadState()
+  },
+
+  async submitEvaluation(_data, _user, eventCode, entryId, scores) {
+    await request(`/judge/competitions/${encodeURIComponent(eventCode)}/entries/${encodeURIComponent(entryId)}/submit`, {
+      method: 'POST',
+      body: { scores },
+    })
+    return this.loadState()
+  },
+
+  async publishResults(_data, _user, eventCode) {
+    const response = await request(`/events/${encodeURIComponent(eventCode)}/results/publish`, { method: 'POST' })
+    return { data: await this.loadState(), publication: response.publication }
+  },
+
+  async loadResults(_data, eventCode, version) {
+    const query = version ? `?version=${encodeURIComponent(version)}` : ''
+    return request(`/events/${encodeURIComponent(eventCode)}/results${query}`, { authenticated: false })
+  },
+
+  async submitAppeal(_data, _user, eventCode, criterion, grounds) {
+    await request(`/events/${encodeURIComponent(eventCode)}/appeals`, {
+      method: 'POST',
+      body: { criterion, grounds },
+    })
+    return this.loadState()
+  },
+
+  async loadAppeals(_data, _user, filters = {}) {
+    const query = new URLSearchParams()
+    if (filters.eventCode) query.set('eventCode', filters.eventCode)
+    if (filters.status) query.set('status', filters.status)
+    return request(`/admin/appeals${query.toString() ? `?${query}` : ''}`)
+  },
+
+  async ruleAppeal(_data, _user, appealId, values) {
+    await request(`/admin/appeals/${encodeURIComponent(appealId)}/rule`, {
+      method: 'POST',
+      body: values,
+    })
+    return this.loadState()
+  },
+
 }

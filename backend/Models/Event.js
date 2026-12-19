@@ -1,5 +1,14 @@
+
 const mongoose = require('mongoose')
 const { EVENT_FORMATS } = require('../utils/festivalRules')
+
+const allocationSchema = new mongoose.Schema({
+  venueId: { type: mongoose.Schema.Types.ObjectId, ref: 'Venue', required: true },
+  venueCode: { type: String, required: true, uppercase: true, trim: true },
+  day: { type: String, required: true },
+  start: { type: String, required: true },
+  end: { type: String, required: true },
+}, { _id: false })
 
 const eventSchema = new mongoose.Schema({
   code: { type: String, required: true, unique: true, immutable: true, uppercase: true, trim: true },
@@ -13,6 +22,16 @@ const eventSchema = new mongoose.Schema({
   ownerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, immutable: true },
   published: { type: Boolean, default: false, required: true },
   registeredCount: { type: Number, default: 0, min: 0 },
+
+  // Task 3: Program allocation
+  allocation: { type: allocationSchema, default: null },
+  allocationVersion: { type: Number, default: 0 },
+  judgeIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  attendanceOpenedAt: { type: Date, default: null },
+  attendanceFinalAt: { type: Date, default: null },
+  cancelledAt: { type: Date, default: null },
+  cancelledById: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  firstResultsPublishedAt: { type: Date, default: null },
 }, { timestamps: true })
 
 eventSchema.index({ published: 1, closing: 1, code: 1 })
