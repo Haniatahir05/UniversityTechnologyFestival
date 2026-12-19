@@ -4,6 +4,7 @@ const Festival = require('../Models/Festival')
 const User = require('../Models/User')
 const { USER_ROLES, eventState, validDate, validDateTime } = require('../utils/festivalRules')
 const { httpError } = require('../utils/httpError')
+const { expireClosedEvents, settleOpenEvents } = require('../utils/registrationSettlement')
 
 const PROFILE_ID = 'P20'
 
@@ -79,6 +80,8 @@ async function advanceClock(req, res, next) {
       const festival = await Festival.findOne({ profileId: PROFILE_ID }).session(session)
       if (!festival) throw httpError(404, 'Configure the festival before advancing its clock.')
       if (clock <= festival.clock) throw httpError(400, 'The festival clock can only advance to a later date and time.')
+      await expireClosedEvents(session, festival.clock, clock)
+      await settleOpenEvents(session, clock)
       festival.clock = clock
       festival.policyRevision += 1
       await festival.save({ session })

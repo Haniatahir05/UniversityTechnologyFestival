@@ -6,6 +6,7 @@ const {
   getOwnedEvents,
   getAdminEvents,
   getOwnedEventStats,
+  getOwnedEventRegistrations,
   createEvent,
   updateEvent,
   setPublication,
@@ -15,11 +16,12 @@ const authorizeRoles = require('../Middleware/roleMiddleware')
 
 const router = express.Router()
 
-router.get('/deadlines', getDeadlines)
+router.get('/deadlines', optionalAuthenticate, getDeadlines)
 router.get('/mine/stats', authenticate, authorizeRoles('Organizer'), getOwnedEventStats)
+router.get('/mine/:code/registrations', authenticate, authorizeRoles('Organizer'), getOwnedEventRegistrations)
 router.get('/admin', authenticate, authorizeRoles('Admin'), getAdminEvents)
 router.get('/mine', authenticate, authorizeRoles('Organizer'), getOwnedEvents)
-router.get('/', getCatalog)
+router.get('/', optionalAuthenticate, getCatalog)
 router.get('/:code', optionalAuthenticate, getEvent)
 router.post('/', authenticate, authorizeRoles('Organizer'), createEvent)
 router.put('/:code', authenticate, authorizeRoles('Organizer'), updateEvent)

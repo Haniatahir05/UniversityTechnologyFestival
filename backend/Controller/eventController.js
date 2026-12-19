@@ -2,7 +2,11 @@ const mongoose = require('mongoose')
 const Event = require('../Models/Event')
 const Festival = require('../Models/Festival')
 const User = require('../Models/User')
+const Registration = require('../Models/Registration')
+const Team = require('../Models/Team')
 const { eventState, validateEvent } = require('../utils/festivalRules')
+const { compareWaitingEntries } = require('../utils/registrationPolicy')
+const { entryParticipantIds } = require('../utils/registrationSettlement')
 const { httpError } = require('../utils/httpError')
 
 const PAGE_SIZE = 6
@@ -23,8 +27,60 @@ function responseEvent(event, clock) {
     organizerName: owner?.name || '',
     published: event.published,
     registeredCount: event.registeredCount || 0,
+    vacancies: Math.max(Number(event.capacity) - Number(event.registeredCount || 0), 0),
+    waitingCount: Number(event.waitingCount || 0),
+    registrationStatus: event.participantRegistration?.status || null,
+    registrationId: event.participantRegistration?.id || null,
+    registrationEntryType: event.participantRegistration?.entryType || null,
     state: eventState(event, clock),
   }
+}
+
+async function addRegistrationMetrics(events, participantId = null) {
+  if (!events.length) return events
+  const eventIds = events.map((event) => event._id)
+  const waitingEntries = await Registration.find({ eventId: { $in: eventIds }, status: 'Waiting', active: true })
+    .select('eventId')
+    .lean()
+  const waitingCounts = new Map()
+  for (const entry of waitingEntries) {
+    const id = String(entry.eventId)
+    waitingCounts.set(id, (waitingCounts.get(id) || 0) + 1)
+  }
+
+  const participantEntries = participantId
+    ? await Registration.find({ eventId: { $in: eventIds }, $or: [{ participantIds: participantId }, { userId: participantId }] })
+      .sort({ submittedAt: -1, createdAt: -1, _id: -1 })
+      .lean()
+    : []
+  const latestByEvent = new Map()
+  for (const entry of participantEntries) {
+    const id = String(entry.eventId)
+    if (!latestByEvent.has(id)) latestByEvent.set(id, entry)
+  }
+
+  return events.map((event) => {
+    const registration = latestByEvent.get(String(event._id))
+    return {
+      ...event,
+      waitingCount: waitingCounts.get(String(event._id)) || 0,
+      participantRegistration: registration ? {
+        id: String(registration._id),
+        status: registration.status || 'Confirmed',
+        entryType: registration.entryType || (event.format === 'Workshop' ? 'WorkshopIndividual' : 'LegacyIndividual'),
+      } : null,
+    }
+  })
+}
+
+function ownedEventFilter(code, ownerId) {
+  return { code, ownerId }
+}
+
+function registrationConfirmedAt(entry) {
+  if (entry.confirmedAt) return entry.confirmedAt
+  if (entry.status === 'Confirmed' || entry.status === undefined) return entry.createdAt || null
+  return null
 }
 
 function codeOrder(a, b) {
@@ -64,7 +120,9 @@ async function getCatalog(req, res, next) {
     })
 
     const count = matching.length
-    const events = matching.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map((event) => responseEvent(event, festival.clock))
+    const pageRecords = matching.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+    const enriched = await addRegistrationMetrics(pageRecords, req.user?.role === 'Participant' ? req.user.id : null)
+    const events = enriched.map((event) => responseEvent(event, festival.clock))
     return res.status(200).json({ events, count, page, pageSize: PAGE_SIZE, totalPages: Math.ceil(count / PAGE_SIZE), clock: festival.clock })
   } catch (error) {
     return next(error)
@@ -77,7 +135,8 @@ async function getDeadlines(req, res, next) {
     if (!festival) throw httpError(404, 'Festival has not been configured yet.')
     const events = await Event.find({ published: true, closing: { $gt: festival.clock } }).populate('ownerId', 'name').lean()
     events.sort((a, b) => a.closing.localeCompare(b.closing) || codeOrder(a, b))
-    return res.status(200).json({ events: events.slice(0, 3).map((event) => responseEvent(event, festival.clock)), clock: festival.clock })
+    const enriched = await addRegistrationMetrics(events.slice(0, 3), req.user?.role === 'Participant' ? req.user.id : null)
+    return res.status(200).json({ events: enriched.map((event) => responseEvent(event, festival.clock)), clock: festival.clock })
   } catch (error) {
     return next(error)
   }
@@ -94,7 +153,8 @@ async function getEvent(req, res, next) {
     if (!event.published && req.user?.role !== 'Admin' && String(event.ownerId?._id || event.ownerId) !== req.user?.id) {
       throw httpError(404, 'Event not found.')
     }
-    return res.status(200).json({ event: responseEvent(event, festival.clock), clock: festival.clock })
+    const [enriched] = await addRegistrationMetrics([event], req.user?.role === 'Participant' ? req.user.id : null)
+    return res.status(200).json({ event: responseEvent(enriched, festival.clock), clock: festival.clock })
   } catch (error) {
     return next(error)
   }
@@ -125,6 +185,128 @@ async function getAdminEvents(req, res, next) {
     const count = events.length
     const items = events.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map((event) => responseEvent(event, festival.clock))
     return res.status(200).json({ events: items, count, page, pageSize: PAGE_SIZE, totalPages: Math.ceil(count / PAGE_SIZE), clock: festival.clock })
+  } catch (error) {
+    return next(error)
+  }
+}
+
+async function getOwnedEventRegistrations(req, res, next) {
+  try {
+    const code = String(req.params.code).trim().toUpperCase()
+    const [event, festival] = await Promise.all([
+      Event.findOne(ownedEventFilter(code, req.user.id)).lean(),
+      Festival.findOne({ profileId: 'P20' }).lean(),
+    ])
+    if (!event) throw httpError(404, 'Owned event not found.')
+    if (!festival) throw httpError(404, 'Festival has not been configured yet.')
+
+    const [registrations, teams] = await Promise.all([
+      Registration.find({ eventId: event._id }).sort({ submittedAt: 1, _id: 1 }).lean(),
+      Team.find({ eventId: event._id }).select('captainId members').lean(),
+    ])
+    const participantIds = [...new Set(registrations.flatMap(entryParticipantIds))]
+    const users = await User.find({ _id: { $in: participantIds } })
+      .select('name email university division')
+      .lean()
+    const usersById = new Map(users.map((user) => [String(user._id), user]))
+    const teamsById = new Map(teams.map((team) => [String(team._id), team]))
+
+    const confirmedRegistrations = await Registration.find({
+      $and: [
+        { $or: [{ participantIds: { $in: participantIds } }, { userId: { $in: participantIds } }] },
+        { $or: [{ status: 'Confirmed' }, { status: { $exists: false } }] },
+      ],
+    }).lean()
+    const confirmedCounts = new Map()
+    for (const entry of confirmedRegistrations) {
+      for (const id of entryParticipantIds(entry)) {
+        confirmedCounts.set(id, (confirmedCounts.get(id) || 0) + 1)
+      }
+    }
+
+    function rosterFor(entry) {
+      const snapshots = entry.originalRoster?.length
+        ? entry.originalRoster
+        : entryParticipantIds(entry).map((userId) => ({ userId }))
+      return snapshots.map((snapshot) => {
+        const userId = String(snapshot.userId)
+        const user = usersById.get(userId)
+        return {
+          userId,
+          name: snapshot.name || user?.name || '',
+          email: snapshot.email || user?.email || '',
+          university: user?.university || '',
+          division: snapshot.division || user?.division || null,
+        }
+      })
+    }
+
+    function responseRegistration(entry) {
+      const team = entry.teamId ? teamsById.get(String(entry.teamId)) : null
+      const roster = rosterFor(entry)
+      const captainSnapshot = entry.originalCaptain
+      const captainId = captainSnapshot?.userId || team?.captainId || null
+      const captainMember = captainId && roster.find((member) => member.userId === String(captainId))
+      const captainUser = captainId && usersById.get(String(captainId))
+      const blockers = []
+      if ((entry.status === 'Waiting') && Number(event.registeredCount) >= Number(event.capacity)) {
+        blockers.push({ type: 'Capacity', message: 'The event has no vacant capacity.' })
+      }
+      if (entry.status === 'Waiting') {
+        for (const member of roster) {
+          const count = Number(confirmedCounts.get(member.userId) || 0)
+          if (count >= 4) blockers.push({
+            type: 'ParticipantLimit',
+            participant: { userId: member.userId, name: member.name, email: member.email },
+            confirmedEntryCount: count,
+            message: 'This participant has reached the four-confirmed-entry limit.',
+          })
+        }
+      }
+
+      return {
+        id: String(entry._id),
+        eventCode: entry.eventCode || event.code,
+        entryType: entry.entryType || (event.format === 'Workshop' ? 'WorkshopIndividual' : 'LegacyIndividual'),
+        status: entry.status || 'Confirmed',
+        active: entry.active !== false && ['Confirmed', 'Waiting'].includes(entry.status || 'Confirmed'),
+        submittedAt: entry.submittedAt || entry.createdAt,
+        confirmedAt: registrationConfirmedAt(entry),
+        withdrawnAt: entry.withdrawnAt || null,
+        expiredAt: entry.expiredAt || null,
+        withdrawalReason: entry.withdrawalReason || '',
+        divisionAtSubmission: entry.divisionAtSubmission || null,
+        teamId: entry.teamId ? String(entry.teamId) : null,
+        captain: captainId ? {
+          userId: String(captainId),
+          name: captainSnapshot?.name || captainMember?.name || captainUser?.name || '',
+          email: captainSnapshot?.email || captainMember?.email || captainUser?.email || '',
+        } : null,
+        roster,
+        blockingReasons: blockers,
+      }
+    }
+
+    const waitingEntries = registrations
+      .filter((entry) => entry.status === 'Waiting' && entry.active !== false)
+      .sort(compareWaitingEntries)
+      .map(responseRegistration)
+
+    return res.status(200).json({
+      event: {
+        code: event.code,
+        title: event.title,
+        format: event.format,
+        capacity: event.capacity,
+        occupancy: Number(event.registeredCount) || 0,
+        vacancies: Math.max(Number(event.capacity) - (Number(event.registeredCount) || 0), 0),
+        fee: event.fee,
+      },
+      registrations: registrations.map(responseRegistration),
+      waitingQueue: waitingEntries,
+      waitingCount: waitingEntries.length,
+      clock: festival.clock,
+    })
   } catch (error) {
     return next(error)
   }
@@ -292,4 +474,4 @@ async function setPublication(req, res, next) {
   }
 }
 
-module.exports = { getCatalog, getDeadlines, getEvent, getOwnedEvents, getAdminEvents, getOwnedEventStats, createEvent, updateEvent, setPublication }
+module.exports = { ownedEventFilter, registrationConfirmedAt, getCatalog, getDeadlines, getEvent, getOwnedEvents, getAdminEvents, getOwnedEventStats, getOwnedEventRegistrations, createEvent, updateEvent, setPublication }

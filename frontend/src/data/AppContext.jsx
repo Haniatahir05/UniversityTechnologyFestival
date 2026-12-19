@@ -77,6 +77,11 @@ export function AppProvider({ children, service = festivalService }) {
     setData(await service.setEventPublication(data, user, eventId, published))
   }, [data, service, user])
 
+  const getOwnedEventRegistrations = useCallback(async (eventCode) => {
+    if (typeof service.getOwnedEventRegistrations !== 'function') throw new Error('Registration inspection requires the festival API connection.')
+    return service.getOwnedEventRegistrations(data, user, eventCode)
+  }, [data, service, user])
+
   const saveFestival = useCallback(async (values) => {
     setData(await service.saveFestival(data, user, values))
   }, [data, service, user])
@@ -89,11 +94,27 @@ export function AppProvider({ children, service = festivalService }) {
     setData(await service.createUser(data, user, values))
   }, [data, service, user])
 
-  const registerForEvent = useCallback(async (eventId) => {
-    setData(await service.registerForEvent(data, user, eventId))
+  const runParticipantAction = useCallback(async (method, ...args) => {
+    if (typeof service[method] !== 'function') throw new Error('This participant action requires the festival API connection.')
+    const result = await service[method](data, user, ...args)
+    if (result?.festival && result?.events) setData(result)
+    else setData(await service.loadState())
+    return result
   }, [data, service, user])
 
-  const value = useMemo(() => ({ data, user, notice, setNotice, say, signIn, signOut, registerParticipant, saveProfile, createEvent, saveEvent, publishEvent, saveFestival, advanceClock, createUser, registerForEvent }), [data, user, notice, say, signIn, signOut, registerParticipant, saveProfile, createEvent, saveEvent, publishEvent, saveFestival, advanceClock, createUser, registerForEvent])
+  const registerForEvent = useCallback((eventId) => runParticipantAction('registerForEvent', eventId), [runParticipantAction])
+  const registerTeamForCompetition = useCallback((eventCode, teamId) => runParticipantAction('registerTeamForCompetition', eventCode, teamId), [runParticipantAction])
+  const createTeam = useCallback((eventCode) => runParticipantAction('createTeam', eventCode), [runParticipantAction])
+  const transferCaptaincy = useCallback((teamId, memberId) => runParticipantAction('transferCaptaincy', teamId, memberId), [runParticipantAction])
+  const leaveTeam = useCallback((teamId) => runParticipantAction('leaveTeam', teamId), [runParticipantAction])
+  const sendTeamInvitation = useCallback((teamId, email) => runParticipantAction('sendTeamInvitation', teamId, email), [runParticipantAction])
+  const revokeTeamInvitation = useCallback((teamId, invitationId) => runParticipantAction('revokeTeamInvitation', teamId, invitationId), [runParticipantAction])
+  const acceptInvitation = useCallback((invitationId) => runParticipantAction('acceptInvitation', invitationId), [runParticipantAction])
+  const declineInvitation = useCallback((invitationId) => runParticipantAction('declineInvitation', invitationId), [runParticipantAction])
+  const withdrawRegistration = useCallback((registrationId, reason) => runParticipantAction('withdrawRegistration', registrationId, reason), [runParticipantAction])
+  const markNotificationRead = useCallback((notificationId) => runParticipantAction('markNotificationRead', notificationId), [runParticipantAction])
+
+  const value = useMemo(() => ({ data, user, notice, setNotice, say, signIn, signOut, registerParticipant, saveProfile, createEvent, saveEvent, publishEvent, getOwnedEventRegistrations, saveFestival, advanceClock, createUser, registerForEvent, registerTeamForCompetition, createTeam, transferCaptaincy, leaveTeam, sendTeamInvitation, revokeTeamInvitation, acceptInvitation, declineInvitation, withdrawRegistration, markNotificationRead }), [data, user, notice, say, signIn, signOut, registerParticipant, saveProfile, createEvent, saveEvent, publishEvent, getOwnedEventRegistrations, saveFestival, advanceClock, createUser, registerForEvent, registerTeamForCompetition, createTeam, transferCaptaincy, leaveTeam, sendTeamInvitation, revokeTeamInvitation, acceptInvitation, declineInvitation, withdrawRegistration, markNotificationRead])
 
   if (loading) return <main className="connection-screen"><div className="connection-card"><p className="eyebrow">University Technology Festival</p><h1>Loading the programme</h1><p>Connecting to the festival service…</p></div></main>
   if (loadError || !data) return <main className="connection-screen"><div className="connection-card"><p className="eyebrow">Festival service</p><h1>Unable to load the programme</h1><p>{loadError || 'The service did not return festival data.'}</p><button className="button button-rust" type="button" onClick={retryLoad}>Try Again</button><small>For a local-only preview, set VITE_DATA_SOURCE=mock.</small></div></main>

@@ -77,6 +77,12 @@ async function readAllEventPages(path) {
   return [...(first.events || []), ...pages.flatMap((page) => page.events || [])]
 }
 
+async function readAllNotifications() {
+  const first = await request('/notifications?page=1&pageSize=100')
+  const pages = await Promise.all(Array.from({ length: Math.max(0, first.totalPages - 1) }, (_, index) => request(`/notifications?page=${index + 2}&pageSize=100`)))
+  return { ...first, notifications: [...(first.notifications || []), ...pages.flatMap((page) => page.notifications || [])] }
+}
+
 function withOrganizerUsers(events, users) {
   const byId = new Map(users.map((user) => [String(user.id), user]))
   for (const event of events) {
@@ -138,16 +144,55 @@ export const apiFestivalService = {
     }
 
     let registrations = []
+    let teams = []
+    let invitations = []
+    let notifications = []
+    let unreadNotificationCount = 0
     if (currentUser?.role === 'Participant') {
-      const response = await request('/registrations/mine')
-      registrations = (response.registrations || []).map((item) => ({
+      const [registrationResponse, teamResponse, invitationResponse, notificationResponse, unreadCountResponse] = await Promise.all([
+        request('/registrations/mine'),
+        request('/teams/mine'),
+        request('/teams/invitations/mine'),
+        readAllNotifications(),
+        request('/notifications/unread-count'),
+      ])
+      registrations = (registrationResponse.registrations || []).map((item) => ({
+        ...item,
         id: String(item.id),
         userId: currentUser.id,
         eventId: String(item.eventId),
+        teamId: item.teamId ? String(item.teamId) : null,
       }))
+      teams = (teamResponse.teams || []).map((team) => {
+        const captain = team.captain || null
+        const event = team.event || null
+        return {
+          ...team,
+          id: String(team.id),
+          eventId: String(event?._id || event?.id || ''),
+          eventCode: team.eventCode || event?.code || '',
+          captainId: String(captain?._id || captain?.id || captain || ''),
+          captain: typeof captain === 'object' ? captain : null,
+          event,
+          members: (team.members || []).map((member) => ({
+            ...member,
+            userId: String(member.userId?._id || member.userId?.id || member.userId),
+            user: typeof member.userId === 'object' ? member.userId : null,
+          })),
+          pendingInvitations: [],
+        }
+      })
+      teams = await Promise.all(teams.map(async (team) => {
+        if (team.captainId !== currentUser.id) return team
+        const response = await request(`/teams/${encodeURIComponent(team.id)}/invitations`)
+        return { ...team, pendingInvitations: response.invitations || [] }
+      }))
+      invitations = invitationResponse.invitations || []
+      notifications = notificationResponse.notifications || []
+      unreadNotificationCount = Number(unreadCountResponse.unreadCount ?? notificationResponse.unreadCount ?? 0)
     }
 
-    return { festival, users, events, registrations, sessionUserId: currentUser?.id || '' }
+    return { festival, users, events, registrations, teams, invitations, notifications, unreadNotificationCount, sessionUserId: currentUser?.id || '' }
   },
 
   async signIn(_data, email, password) {
@@ -199,6 +244,10 @@ export const apiFestivalService = {
     return this.loadState()
   },
 
+  async getOwnedEventRegistrations(_data, _user, eventCode) {
+    return request(`/events/mine/${encodeURIComponent(eventCode)}/registrations`)
+  },
+
   async saveFestival(_data, _user, values) {
     await request('/festival', { method: 'PUT', body: { ...values, clock: _data.festival.clock } })
     return this.loadState()
@@ -218,7 +267,49 @@ export const apiFestivalService = {
   async registerForEvent(data, _user, eventId) {
     const event = data.events.find((item) => item.id === eventId)
     if (!event) throw new Error('Event not found in the current programme. Refresh and try again.')
-    await request(`/registrations/${encodeURIComponent(event.code)}`, { method: 'POST' })
-    return this.loadState()
+    return request(`/registrations/${encodeURIComponent(event.code)}`, { method: 'POST' })
+  },
+
+  async registerTeamForCompetition(_data, _user, eventCode, teamId) {
+    return request(`/registrations/${encodeURIComponent(eventCode)}/team/${encodeURIComponent(teamId)}`, { method: 'POST' })
+  },
+
+  async createTeam(_data, _user, eventCode) {
+    return request(`/teams/events/${encodeURIComponent(eventCode)}`, { method: 'POST' })
+  },
+
+  async transferCaptaincy(_data, _user, teamId, memberId) {
+    return request(`/teams/${encodeURIComponent(teamId)}/captain`, { method: 'PATCH', body: { memberId } })
+  },
+
+  async leaveTeam(_data, _user, teamId) {
+    return request(`/teams/${encodeURIComponent(teamId)}/members/me`, { method: 'DELETE' })
+  },
+
+  async sendTeamInvitation(_data, _user, teamId, email) {
+    return request(`/teams/${encodeURIComponent(teamId)}/invitations`, { method: 'POST', body: { email } })
+  },
+
+  async revokeTeamInvitation(_data, _user, teamId, invitationId) {
+    return request(`/teams/${encodeURIComponent(teamId)}/invitations/${encodeURIComponent(invitationId)}/revoke`, { method: 'PATCH' })
+  },
+
+  async acceptInvitation(_data, _user, invitationId) {
+    return request(`/teams/invitations/${encodeURIComponent(invitationId)}/accept`, { method: 'POST' })
+  },
+
+  async declineInvitation(_data, _user, invitationId) {
+    return request(`/teams/invitations/${encodeURIComponent(invitationId)}/decline`, { method: 'POST' })
+  },
+
+  async withdrawRegistration(_data, _user, registrationId, reason) {
+    return request(`/registrations/${encodeURIComponent(registrationId)}/withdraw`, {
+      method: 'PATCH',
+      body: reason === undefined ? {} : { reason },
+    })
+  },
+
+  async markNotificationRead(_data, _user, notificationId) {
+    return request(`/notifications/${encodeURIComponent(notificationId)}/read`, { method: 'PATCH' })
   },
 }
