@@ -186,7 +186,7 @@ export const apiFestivalService = {
     let allowance = { confirmedCount: 0, remainingAllowance: 4, allowanceLimit: 4 }
     if (currentUser?.role === 'Participant') {
       const [teamList, received, sent, myEntries, myNotices] = await Promise.all([
-        request('/teams/task3/mine'),
+        request('/teams/mine'),
         request('/invitations/received'),
         request('/invitations/sent'),
         request('/entries/mine'),

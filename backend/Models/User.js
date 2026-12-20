@@ -8,16 +8,12 @@ const userSchema = new mongoose.Schema({
   role: { type: String, enum: USER_ROLES, required: true },
   university: { type: String, required: true, trim: true, maxlength: 160 },
   division: { type: String, enum: ['', ...DIVISIONS], default: '' },
-  confirmedEntryCount: { type: Number, default: 0, min: 0, validate: Number.isInteger, select: false },
-  registrationRevision: { type: Number, default: 0, min: 0, validate: Number.isInteger, select: false },
   tokenVersion: { type: Number, default: 0, select: false },
 }, { timestamps: true, toJSON: { transform: (_doc, ret) => {
   ret.id = String(ret._id)
   delete ret._id
   delete ret.__v
   delete ret.password
-  delete ret.confirmedEntryCount
-  delete ret.registrationRevision
   delete ret.tokenVersion
   return ret
 } } })

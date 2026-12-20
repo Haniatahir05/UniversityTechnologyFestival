@@ -5,7 +5,7 @@ const {
   declineInvitation,
   getReceivedInvitations,
   getSentInvitations,
-} = require('../Controller/task3TeamController')
+} = require('../Controller/teamController')
 const { authenticate } = require('../Middleware/authMiddleware')
 const authorizeRoles = require('../Middleware/roleMiddleware')
 const { idempotency } = require('../Middleware/idempotencyMiddleware')
@@ -13,7 +13,6 @@ const { idempotency } = require('../Middleware/idempotencyMiddleware')
 const router = express.Router()
 
 router.use(authenticate, authorizeRoles('Participant'), idempotency)
-
 router.get('/received', getReceivedInvitations)
 router.get('/sent', getSentInvitations)
 router.post('/:invitationId/revoke', revokeInvitation)

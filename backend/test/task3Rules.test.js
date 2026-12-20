@@ -126,6 +126,17 @@ test('settlement skips claims with a schedule conflict, keeps their place', () =
   assert.deepEqual(promotions.map((entry) => entry.id), ['x3'])
 })
 
+test('settlement treats opening as inclusive and closing as exclusive', () => {
+  const event = {
+    id: 'boundary', code: 'BOUND1', format: 'Workshop', capacity: 1, fee: 100,
+    opening: '2027-04-14T10:00', closing: '2027-04-14T12:00', published: true,
+  }
+  const claim = { id: 'boundary-entry', eventId: 'boundary', division: 'A', memberIds: ['u1'], status: 'waiting', sequence: 1 }
+  assert.deepEqual(planSettlement([event], [claim], '2027-04-14T10:00').map((entry) => entry.id), ['boundary-entry'])
+  claim.status = 'waiting'
+  assert.deepEqual(planSettlement([event], [claim], '2027-04-14T12:00'), [])
+})
+
 test('settlement never admits anyone to a cancelled event', () => {
   const clock = '2027-04-14T10:00'
   const cancelled = {

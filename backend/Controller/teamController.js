@@ -1,562 +1,395 @@
-const mongoose = require('mongoose')
 const Event = require('../Models/Event')
-const Festival = require('../Models/Festival')
 const Invitation = require('../Models/Invitation')
-const Notification = require('../Models/Notification')
 const Team = require('../Models/Team')
 const User = require('../Models/User')
-const { normalizeEmail, validEmail } = require('../utils/festivalRules')
-const { httpError } = require('../utils/httpError')
+const Entry = require('../Models/Entry')
+const { TEAM_MAX_MEMBERS } = require('../utils/entryRules')
+const { eventState, normalizeEmail, validEmail } = require('../utils/festivalRules')
 const {
-  assertAcceptedTeamCapacity,
-  assertCanLeaveTeam,
-  assertCaptain,
-  assertCaptainTransfer,
-  assertCompetitionOpen,
-  assertInvitationPending,
-  assertInvitationRecipient,
-  assertNotTeamMember,
-  assertParticipant,
-  assertTeamUnlocked,
-  hasPendingInvitation,
-} = require('../utils/teamInvitationRules')
+  withEntryTransaction,
+  loadUsers,
+  responseInvitation,
+  responseTeam,
+  notify,
+} = require('../utils/entryService')
+const { httpError } = require('../utils/httpError')
 
-async function lockParticipant(participantId, session) {
-  const result = await User.updateOne(
-    { _id: participantId, role: 'Participant' },
-    { $inc: { registrationRevision: 1 } },
-    { session }
-  )
-  if (result.matchedCount !== 1) throw httpError(404, 'Registered participant account not found.')
-}
-
-async function incrementTeamRevision(team, session, { captainId, requireUnlocked = true } = {}) {
-  const filter = { _id: team._id }
-  if (captainId) filter.captainId = captainId
-  if (requireUnlocked) filter.lockedByRegistrationId = null
-  const result = await Team.updateOne(filter, { $inc: { revision: 1 } }, { session })
-  if (result.matchedCount !== 1) {
-    throw httpError(409, requireUnlocked ? 'The team roster is locked or has changed.' : 'The team has changed; retry the action.')
+async function openCompetition(session, festival, eventId) {
+  const event = await Event.findById(eventId).session(session)
+  if (!event || !event.published || event.format !== 'Competition') {
+    throw httpError(404, 'Published competition not found.')
   }
-}
-
-async function loadOpenCompetition(eventCode, session) {
-  const festival = await Festival.findOne({ profileId: 'P20' }).session(session)
-  if (!festival) throw httpError(404, 'Festival has not been configured yet.')
-  const event = await Event.findOne({ code: String(eventCode).trim().toUpperCase() }).session(session)
-  if (!event) throw httpError(404, 'Competition event not found.')
-  assertCompetitionOpen(event, festival.clock)
-  return { event, festival }
-}
-
-async function loadTeamContext(teamId, session) {
-  const team = await Team.findById(teamId).session(session)
-  if (!team) throw httpError(404, 'Team not found.')
-  const { event, festival } = await loadOpenCompetition(team.eventCode, session)
-  if (String(event._id) !== String(team.eventId)) throw httpError(409, 'The team competition reference is inconsistent.')
-  return { team, event, festival }
-}
-
-function pakistanDateTimeToDate(value) {
-  const date = new Date(`${value}:00+05:00`)
-  if (Number.isNaN(date.getTime())) throw httpError(400, 'The competition has an invalid closing time.')
-  return date
-}
-
-async function notify(records, session) {
-  if (records.length) await Notification.create(records, { session })
-}
-
-async function expireOtherInvitations(eventId, participantId, excludedInvitationId, session) {
-  const filter = {
-    eventId,
-    recipientId: participantId,
-    status: 'Pending',
+  if (event.cancelledAt) throw httpError(409, 'This event has been cancelled.')
+  if (eventState(event, festival.clock) !== 'Open') {
+    throw httpError(409, 'Team changes are permitted only while registration for this competition is open.')
   }
-  if (excludedInvitationId) filter._id = { $ne: excludedInvitationId }
-  const pending = await Invitation.find(filter).session(session).lean()
-  if (!pending.length) return 0
-
-  const expiredAt = new Date()
-  const invitationIds = pending.map((invitation) => invitation._id)
-  const result = await Invitation.updateMany(
-    { _id: { $in: invitationIds }, status: 'Pending' },
-    { $set: { status: 'Expired', expiredAt, expirationReason: 'JoinedAnotherTeam' } },
-    { session }
-  )
-  if (result.modifiedCount !== pending.length) {
-    throw httpError(409, 'Pending invitations changed while the participant joined a team.')
-  }
-
-  const notifications = []
-  for (const invitation of pending) {
-    notifications.push({
-      recipientId: invitation.recipientId,
-      eventId: invitation.eventId,
-      eventCode: invitation.eventCode,
-      action: 'InvitationExpired',
-      message: `Your invitation for ${invitation.eventCode} expired because you joined another team in this competition.`,
-      actorId: participantId,
-      teamId: invitation.teamId,
-      invitationId: invitation._id,
-    })
-    if (String(invitation.senderId) !== String(participantId)) {
-      notifications.push({
-        recipientId: invitation.senderId,
-        eventId: invitation.eventId,
-        eventCode: invitation.eventCode,
-        action: 'InvitationExpired',
-        message: `An invitation for ${invitation.eventCode} expired because the participant joined another team.`,
-        actorId: participantId,
-        teamId: invitation.teamId,
-        invitationId: invitation._id,
-      })
-    }
-  }
-  await notify(notifications, session)
-  return pending.length
+  return event
 }
 
-function mapInvitation(invitation) {
-  const teamId = invitation.teamId?._id || invitation.teamId
-  const senderId = invitation.senderId?._id || invitation.senderId
-  return {
-    id: String(invitation._id),
-    status: invitation.status,
-    senderId: String(senderId),
-    senderName: invitation.senderId?.name || '',
-    recipientEmail: invitation.recipientEmail,
-    eventCode: invitation.eventCode,
-    teamId: String(teamId),
-    createdAt: invitation.createdAt,
-    expiresAt: invitation.expiresAt,
-    respondedAt: invitation.respondedAt,
-    revokedAt: invitation.revokedAt,
-    expiredAt: invitation.expiredAt,
-    expirationReason: invitation.expirationReason,
-  }
+async function teamResponses(teams, session) {
+  if (!teams.length) return []
+  const teamIds = teams.map((team) => team._id)
+  const [invitations, activeEntries] = await Promise.all([
+    Invitation.find({ teamId: { $in: teamIds }, status: 'pending' }).sort({ createdAt: 1, _id: 1 }).session(session).lean(),
+    Entry.find({ teamId: { $in: teamIds }, status: { $in: ['confirmed', 'waiting'] } }).session(session).lean(),
+  ])
+  const memberIds = teams.flatMap((team) => team.memberIds)
+  const usersById = await loadUsers(memberIds, session)
+  return teams.map((team) => responseTeam(
+    team,
+    usersById,
+    invitations.filter((item) => String(item.teamId) === String(team._id)),
+    activeEntries.find((item) => String(item.teamId) === String(team._id)) || null
+  ))
 }
 
-async function createTeam(req, res, next) {
-  try { assertParticipant(req.user) }
-  catch (error) { return next(error) }
-
-  const session = await mongoose.startSession()
-  let result
+async function formTeam(req, res, next) {
   try {
-    await session.withTransaction(async () => {
-      const { event } = await loadOpenCompetition(req.params.code, session)
-      await lockParticipant(req.user.id, session)
-      const existingTeam = await Team.findOne({ eventId: event._id, 'members.userId': req.user.id }).session(session)
-      if (existingTeam) throw httpError(409, 'You already belong to a team for this competition.')
+    const code = String(req.body.eventCode || '').trim().toUpperCase()
+    const name = typeof req.body.name === 'string' ? req.body.name.trim() : ''
+    if (!name) throw httpError(400, 'A team name is required.')
 
-      const createdAt = new Date()
-      const [team] = await Team.create([{
+    const team = await withEntryTransaction(async ({ session, festival, now }) => {
+      const event = await Event.findOne({ code, published: true, format: 'Competition' }).session(session)
+      if (!event) throw httpError(404, 'Published competition not found.')
+      if (event.cancelledAt) throw httpError(409, 'This event has been cancelled.')
+      if (eventState(event, festival.clock) !== 'Open') {
+        throw httpError(409, 'Teams may be formed only while registration for this competition is open.')
+      }
+      const existing = await Team.findOne({ eventId: event._id, memberIds: req.user.id }).session(session)
+      if (existing) throw httpError(409, `You already belong to a team in ${event.code}.`)
+
+      const [created] = await Team.create([{
         eventId: event._id,
         eventCode: event.code,
+        name,
         captainId: req.user.id,
-        members: [{ userId: req.user.id, acceptedAt: createdAt }],
-        lockedByRegistrationId: null,
-        createdBy: req.user.id,
+        memberIds: [req.user.id],
+        locked: false,
+        activeEntryId: null,
       }], { session })
 
-      const expiredInvitations = await expireOtherInvitations(event._id, req.user.id, null, session)
-      result = { team, expiredInvitations }
+      // Forming a team expires the participant's other pending invitations
+      // for this competition.
+      await Invitation.updateMany(
+        { eventId: event._id, recipientId: req.user.id, status: 'pending' },
+        { $set: { status: 'expired', resolvedAt: now } },
+        { session }
+      )
+      return created
+    })
+
+    const [response] = await teamResponses([team])
+    return res.status(201).json({ message: `Team ${team.name} formed for ${team.eventCode}.`, team: response })
+  } catch (error) {
+    return next(error)
+  }
+}
+
+async function getMyTeams(req, res, next) {
+  try {
+    const teams = await Team.find({ memberIds: req.user.id }).sort({ eventCode: 1, createdAt: 1 }).lean()
+    const responses = await teamResponses(teams)
+    return res.status(200).json({ teams: responses, count: responses.length })
+  } catch (error) {
+    return next(error)
+  }
+}
+
+async function inviteToTeam(req, res, next) {
+  try {
+    const email = normalizeEmail(req.body.email)
+    if (!validEmail(email)) throw httpError(400, 'Enter a valid email address.')
+
+    const invitation = await withEntryTransaction(async ({ session, festival, now }) => {
+      const team = await Team.findById(req.params.teamId).session(session)
+      if (!team) throw httpError(404, 'Team not found.')
+      if (String(team.captainId) !== req.user.id) {
+        throw httpError(403, 'Only the captain may invite participants to this team.')
+      }
+      if (team.locked) throw httpError(409, 'This team roster is locked by its entry.')
+      const event = await openCompetition(session, festival, team.eventId)
+      if (team.memberIds.length >= TEAM_MAX_MEMBERS) {
+        throw httpError(409, `A team may have at most ${TEAM_MAX_MEMBERS} members.`)
+      }
+
+      const recipient = await User.findOne({ email }).session(session)
+      if (!recipient || recipient.role !== 'Participant') {
+        throw httpError(404, 'No registered participant account uses that email address.')
+      }
+      if (team.memberIds.some((memberId) => String(memberId) === String(recipient._id))) {
+        throw httpError(409, 'That participant is already a member of this team.')
+      }
+      const outstanding = await Invitation.findOne({
+        teamId: team._id,
+        recipientId: recipient._id,
+        status: 'pending',
+      }).session(session)
+      if (outstanding) {
+        throw httpError(409, 'This team already has an outstanding invitation for that participant.')
+      }
+
+      const captain = await User.findById(req.user.id).session(session)
+      const [created] = await Invitation.create([{
+        teamId: team._id,
+        eventId: event._id,
+        eventCode: event.code,
+        teamName: team.name,
+        senderId: captain._id,
+        senderName: captain.name,
+        recipientId: recipient._id,
+        recipientName: recipient.name,
+        recipientEmail: recipient.email,
+        status: 'pending',
+        createdAt: now,
+        resolvedAt: null,
+      }], { session })
+
+      await notify(session, [{
+        recipientId: recipient._id,
+        type: 'invitation_received',
+        eventCode: event.code,
+        teamId: team._id,
+        teamName: team.name,
+        entryId: null,
+        message: `${captain.name} invited you to join team ${team.name} in ${event.code}.`,
+        reason: '',
+        createdAt: now,
+      }])
+      return created
     })
 
     return res.status(201).json({
-      message: `Team created for ${result.team.eventCode}.`,
-      team: {
-        id: String(result.team._id),
-        eventId: String(result.team.eventId),
-        eventCode: result.team.eventCode,
-        captainId: String(result.team.captainId),
-        members: result.team.members.map((member) => ({ userId: String(member.userId), acceptedAt: member.acceptedAt })),
-        locked: Boolean(result.team.lockedByRegistrationId),
-      },
-      expiredInvitationCount: result.expiredInvitations,
+      message: `Invitation sent to ${invitation.recipientEmail}.`,
+      invitation: responseInvitation(invitation),
     })
   } catch (error) {
-    if (error.code === 11000) return next(httpError(409, 'You already belong to a team for this competition.'))
+    if (error.code === 11000) {
+      return next(httpError(409, 'This team already has an outstanding invitation for that participant.'))
+    }
     return next(error)
-  } finally {
-    await session.endSession()
-  }
-}
-
-async function listMyTeams(req, res, next) {
-  try {
-    const teams = await Team.find({ 'members.userId': req.user.id })
-      .populate('members.userId', 'name email university division')
-      .populate('captainId', 'name email')
-      .populate('eventId', 'code title format opening closing published')
-      .lean()
-    return res.status(200).json({
-      teams: teams.map((team) => ({
-        id: String(team._id),
-        event: team.eventId,
-        eventCode: team.eventCode,
-        captain: team.captainId,
-        members: team.members,
-        locked: Boolean(team.lockedByRegistrationId),
-      })),
-      count: teams.length,
-    })
-  } catch (error) {
-    return next(error)
-  }
-}
-
-async function listMyInvitations(req, res, next) {
-  try {
-    const invitations = await Invitation.find({ recipientId: req.user.id, status: 'Pending' })
-      .populate('teamId', 'eventCode captainId members lockedByRegistrationId')
-      .populate('eventId', 'code title format opening closing published')
-      .populate('senderId', 'name email')
-      .sort({ createdAt: 1, _id: 1 })
-      .lean()
-    return res.status(200).json({ invitations: invitations.map(mapInvitation), count: invitations.length })
-  } catch (error) {
-    return next(error)
-  }
-}
-
-async function listTeamInvitations(req, res, next) {
-  const session = await mongoose.startSession()
-  try {
-    const team = await Team.findById(req.params.teamId).session(session)
-    if (!team) throw httpError(404, 'Team not found.')
-    assertCaptain(team, req.user.id)
-    const invitations = await Invitation.find({ teamId: team._id, status: 'Pending' })
-      .sort({ createdAt: 1, _id: 1 })
-      .session(session)
-      .lean()
-    return res.status(200).json({ invitations: invitations.map(mapInvitation), count: invitations.length })
-  } catch (error) {
-    return next(error)
-  } finally {
-    await session.endSession()
-  }
-}
-
-async function sendInvitation(req, res, next) {
-  const email = normalizeEmail(req.body.email)
-  if (!validEmail(email)) return next(httpError(400, 'Enter a valid participant email address.'))
-
-  const session = await mongoose.startSession()
-  let result
-  try {
-    await session.withTransaction(async () => {
-      const { team, event } = await loadTeamContext(req.params.teamId, session)
-      assertCaptain(team, req.user.id)
-      assertTeamUnlocked(team)
-      assertAcceptedTeamCapacity(team)
-
-      const recipient = await User.findOne({ email, role: 'Participant' }).session(session).lean()
-      if (!recipient) throw httpError(404, 'No registered participant was found for that email address.')
-      if (String(recipient._id) === req.user.id) throw httpError(400, 'You cannot invite yourself to your team.')
-
-      await lockParticipant(recipient._id, session)
-      await incrementTeamRevision(team, session, { captainId: req.user.id })
-
-      const refreshedTeam = await Team.findById(team._id).session(session)
-      assertTeamUnlocked(refreshedTeam)
-      assertCaptain(refreshedTeam, req.user.id)
-      assertAcceptedTeamCapacity(refreshedTeam)
-      assertNotTeamMember(refreshedTeam, recipient._id)
-
-      const existingMembership = await Team.findOne({
-        eventId: event._id,
-        'members.userId': recipient._id,
-      }).session(session).lean()
-      if (existingMembership) throw httpError(409, 'This participant already belongs to a team for this competition.')
-
-      const invitationHistory = await Invitation.find({ teamId: team._id, recipientId: recipient._id })
-        .select('recipientId status')
-        .session(session)
-        .lean()
-      if (hasPendingInvitation(invitationHistory, recipient._id)) {
-        throw httpError(409, 'An outstanding invitation already exists for this participant and team.')
-      }
-
-      const [invitation] = await Invitation.create([{
-        teamId: team._id,
-        eventId: event._id,
-        eventCode: event.code,
-        senderId: req.user.id,
-        recipientId: recipient._id,
-        recipientEmail: email,
-        status: 'Pending',
-        expiresAt: pakistanDateTimeToDate(event.closing),
-      }], { session })
-      await notify([{
-        recipientId: recipient._id,
-        eventId: event._id,
-        eventCode: event.code,
-        action: 'InvitationReceived',
-        message: `You have been invited to join a team for ${event.code}.`,
-        actorId: req.user.id,
-        teamId: team._id,
-        invitationId: invitation._id,
-      }], session)
-      result = invitation
-    })
-
-    return res.status(201).json({ message: `Invitation sent to ${result.recipientEmail}.`, invitation: mapInvitation(result) })
-  } catch (error) {
-    if (error.code === 11000) return next(httpError(409, 'An outstanding invitation already exists for this participant and team.'))
-    return next(error)
-  } finally {
-    await session.endSession()
-  }
-}
-
-async function acceptInvitation(req, res, next) {
-  const session = await mongoose.startSession()
-  let result
-  try {
-    await session.withTransaction(async () => {
-      const invitation = await Invitation.findById(req.params.invitationId).session(session)
-      assertInvitationRecipient(invitation, req.user.id)
-      assertInvitationPending(invitation)
-
-      await lockParticipant(req.user.id, session)
-      const { team, event } = await loadTeamContext(invitation.teamId, session)
-      if (String(team.eventId) !== String(invitation.eventId)) throw httpError(409, 'The invitation competition reference is inconsistent.')
-      assertTeamUnlocked(team)
-      assertNotTeamMember(team, req.user.id)
-      assertAcceptedTeamCapacity(team)
-
-      const existingMembership = await Team.findOne({
-        eventId: event._id,
-        'members.userId': req.user.id,
-      }).session(session).lean()
-      if (existingMembership) throw httpError(409, 'You already belong to another team for this competition.')
-
-      const acceptedAt = new Date()
-      const updatedTeam = await Team.findOneAndUpdate(
-        {
-          _id: team._id,
-          lockedByRegistrationId: null,
-          'members.userId': { $ne: req.user.id },
-          memberIds: { $ne: req.user.id },
-          $expr: { $lt: [{ $size: '$members' }, 5] },
-        },
-        {
-          $push: {
-            members: { userId: req.user.id, acceptedAt },
-            memberIds: req.user.id,
-          },
-          $inc: { revision: 1 },
-        },
-        { new: true, session, runValidators: true }
-      )
-      if (!updatedTeam) throw httpError(409, 'The team is locked, full, or has changed.')
-
-      const acceptedInvitation = await Invitation.findOneAndUpdate(
-        { _id: invitation._id, recipientId: req.user.id, status: 'Pending' },
-        { $set: { status: 'Accepted', respondedAt: acceptedAt } },
-        { new: true, runValidators: true, session }
-      )
-      if (!acceptedInvitation) throw httpError(409, 'This invitation is no longer outstanding.')
-
-      const expiredCount = await expireOtherInvitations(event._id, req.user.id, invitation._id, session)
-      await notify([{
-        recipientId: updatedTeam.captainId,
-        eventId: event._id,
-        eventCode: event.code,
-        action: 'InvitationAccepted',
-        message: `A participant accepted your invitation for ${event.code}.`,
-        actorId: req.user.id,
-        teamId: updatedTeam._id,
-        invitationId: invitation._id,
-      }], session)
-      result = { team: updatedTeam, eventCode: event.code, expiredCount }
-    })
-
-    return res.status(200).json({
-      message: `Invitation accepted for ${result.eventCode}.`,
-      teamId: String(result.team._id),
-      expiredInvitationCount: result.expiredCount,
-    })
-  } catch (error) {
-    if (error.code === 11000) return next(httpError(409, 'You already belong to a team for this competition.'))
-    return next(error)
-  } finally {
-    await session.endSession()
-  }
-}
-
-async function declineInvitation(req, res, next) {
-  const session = await mongoose.startSession()
-  let result
-  try {
-    await session.withTransaction(async () => {
-      const invitation = await Invitation.findById(req.params.invitationId).session(session)
-      assertInvitationRecipient(invitation, req.user.id)
-      assertInvitationPending(invitation)
-      const { team, event } = await loadTeamContext(invitation.teamId, session)
-      assertTeamUnlocked(team)
-      await incrementTeamRevision(team, session)
-
-      const respondedAt = new Date()
-      const declined = await Invitation.findOneAndUpdate(
-        { _id: invitation._id, recipientId: req.user.id, status: 'Pending' },
-        { $set: { status: 'Declined', respondedAt } },
-        { new: true, runValidators: true, session }
-      )
-      if (!declined) throw httpError(409, 'This invitation is no longer outstanding.')
-
-      await notify([{
-        recipientId: team.captainId,
-        eventId: event._id,
-        eventCode: event.code,
-        action: 'InvitationDeclined',
-        message: `A participant declined your invitation for ${event.code}.`,
-        actorId: req.user.id,
-        teamId: team._id,
-        invitationId: invitation._id,
-      }], session)
-      result = { eventCode: event.code }
-    })
-
-    return res.status(200).json({ message: `Invitation declined for ${result.eventCode}.` })
-  } catch (error) {
-    return next(error)
-  } finally {
-    await session.endSession()
   }
 }
 
 async function revokeInvitation(req, res, next) {
-  const session = await mongoose.startSession()
-  let result
   try {
-    await session.withTransaction(async () => {
-      const { team, event } = await loadTeamContext(req.params.teamId, session)
-      assertCaptain(team, req.user.id)
-      assertTeamUnlocked(team)
-      await incrementTeamRevision(team, session, { captainId: req.user.id })
-
-      const invitation = await Invitation.findOne({
-        _id: req.params.invitationId,
-        teamId: team._id,
-        status: 'Pending',
-      }).session(session)
-      assertInvitationPending(invitation)
-
-      const revokedAt = new Date()
-      const revoked = await Invitation.findOneAndUpdate(
-        { _id: invitation._id, teamId: team._id, status: 'Pending' },
-        { $set: { status: 'Revoked', revokedAt } },
-        { new: true, runValidators: true, session }
-      )
-      if (!revoked) throw httpError(409, 'This invitation is no longer outstanding.')
-
-      await notify([{
-        recipientId: revoked.recipientId,
-        eventId: event._id,
-        eventCode: event.code,
-        action: 'InvitationRevoked',
-        message: `Your invitation for ${event.code} was revoked by the team captain.`,
-        actorId: req.user.id,
-        teamId: team._id,
-        invitationId: revoked._id,
-      }], session)
-      result = { eventCode: event.code }
+    const invitation = await withEntryTransaction(async ({ session, now }) => {
+      const record = await Invitation.findById(req.params.invitationId).session(session)
+      if (!record) throw httpError(404, 'Invitation not found.')
+      const team = await Team.findById(record.teamId).session(session)
+      if (!team || String(team.captainId) !== req.user.id) {
+        throw httpError(403, 'Only the captain may revoke this invitation.')
+      }
+      if (record.status !== 'pending') {
+        throw httpError(409, 'Only an outstanding invitation can be revoked.')
+      }
+      record.status = 'revoked'
+      record.resolvedAt = now
+      await record.save({ session })
+      await notify(session, [{
+        recipientId: record.recipientId,
+        type: 'invitation_revoked',
+        eventCode: record.eventCode,
+        teamId: record.teamId,
+        teamName: record.teamName,
+        entryId: null,
+        message: `Your invitation to join team ${record.teamName} in ${record.eventCode} was revoked.`,
+        reason: '',
+        createdAt: now,
+      }])
+      return record
     })
-
-    return res.status(200).json({ message: `Invitation revoked for ${result.eventCode}.` })
+    return res.status(200).json({ message: 'Invitation revoked.', invitation: responseInvitation(invitation) })
   } catch (error) {
     return next(error)
-  } finally {
-    await session.endSession()
+  }
+}
+
+async function acceptInvitation(req, res, next) {
+  try {
+    const team = await withEntryTransaction(async ({ session, festival, now }) => {
+      const invitation = await Invitation.findById(req.params.invitationId).session(session)
+      if (!invitation) throw httpError(404, 'Invitation not found.')
+      if (String(invitation.recipientId) !== req.user.id) {
+        throw httpError(403, 'Only the invitation recipient may accept it.')
+      }
+      if (invitation.status !== 'pending') {
+        throw httpError(409, 'This invitation is no longer outstanding.')
+      }
+      const record = await Team.findById(invitation.teamId).session(session)
+      if (!record) throw httpError(404, 'Team not found.')
+      if (record.locked) throw httpError(409, 'This team roster is locked by its entry.')
+      await openCompetition(session, festival, record.eventId)
+      if (record.memberIds.length >= TEAM_MAX_MEMBERS) {
+        throw httpError(409, `A team may have at most ${TEAM_MAX_MEMBERS} members.`)
+      }
+      const otherTeam = await Team.findOne({
+        eventId: record.eventId,
+        memberIds: req.user.id,
+        _id: { $ne: record._id },
+      }).session(session)
+      if (otherTeam) {
+        throw httpError(409, `You already belong to a team in ${record.eventCode}.`)
+      }
+
+      record.memberIds.push(req.user.id)
+      await record.save({ session })
+      invitation.status = 'accepted'
+      invitation.resolvedAt = now
+      await invitation.save({ session })
+
+      // Joining a team expires the participant's other pending invitations
+      // for this competition.
+      await Invitation.updateMany(
+        { eventId: record.eventId, recipientId: req.user.id, status: 'pending', _id: { $ne: invitation._id } },
+        { $set: { status: 'expired', resolvedAt: now } },
+        { session }
+      )
+
+      const recipient = await User.findById(req.user.id).session(session)
+      await notify(session, [{
+        recipientId: record.captainId,
+        type: 'invitation_accepted',
+        eventCode: record.eventCode,
+        teamId: record._id,
+        teamName: record.name,
+        entryId: null,
+        message: `${recipient.name} accepted your invitation to join team ${record.name} in ${record.eventCode}.`,
+        reason: '',
+        createdAt: now,
+      }])
+      return record
+    })
+
+    const [response] = await teamResponses([team])
+    return res.status(200).json({ message: `You joined team ${team.name} in ${team.eventCode}.`, team: response })
+  } catch (error) {
+    return next(error)
+  }
+}
+
+async function declineInvitation(req, res, next) {
+  try {
+    const invitation = await withEntryTransaction(async ({ session, now }) => {
+      const record = await Invitation.findById(req.params.invitationId).session(session)
+      if (!record) throw httpError(404, 'Invitation not found.')
+      if (String(record.recipientId) !== req.user.id) {
+        throw httpError(403, 'Only the invitation recipient may decline it.')
+      }
+      if (record.status !== 'pending') {
+        throw httpError(409, 'This invitation is no longer outstanding.')
+      }
+      record.status = 'declined'
+      record.resolvedAt = now
+      await record.save({ session })
+      const team = await Team.findById(record.teamId).session(session)
+      const recipient = await User.findById(req.user.id).session(session)
+      if (team) {
+        await notify(session, [{
+          recipientId: team.captainId,
+          type: 'invitation_declined',
+          eventCode: record.eventCode,
+          teamId: record.teamId,
+          teamName: record.teamName,
+          entryId: null,
+          message: `${recipient.name} declined your invitation to join team ${record.teamName} in ${record.eventCode}.`,
+          reason: '',
+          createdAt: now,
+        }])
+      }
+      return record
+    })
+    return res.status(200).json({ message: 'Invitation declined.', invitation: responseInvitation(invitation) })
+  } catch (error) {
+    return next(error)
   }
 }
 
 async function leaveTeam(req, res, next) {
-  const session = await mongoose.startSession()
-  let result
   try {
-    await session.withTransaction(async () => {
-      const { team, event } = await loadTeamContext(req.params.teamId, session)
-      assertTeamUnlocked(team)
-      assertCanLeaveTeam(team, req.user.id)
-      await lockParticipant(req.user.id, session)
-
-      const update = await Team.updateOne(
-        {
-          _id: team._id,
-          lockedByRegistrationId: null,
-          captainId: { $ne: req.user.id },
-          'members.userId': req.user.id,
-          memberIds: req.user.id,
-        },
-        {
-          $pull: {
-            members: { userId: req.user.id },
-            memberIds: req.user.id,
-          },
-          $inc: { revision: 1 },
-        },
-        { session }
-      )
-      if (update.matchedCount !== 1) throw httpError(409, 'The team changed before membership could be updated.')
-      result = { eventCode: event.code }
+    const team = await withEntryTransaction(async ({ session, festival }) => {
+      const record = await Team.findById(req.params.teamId).session(session)
+      if (!record) throw httpError(404, 'Team not found.')
+      if (!record.memberIds.some((memberId) => String(memberId) === req.user.id)) {
+        throw httpError(403, 'You are not a member of this team.')
+      }
+      if (record.locked) throw httpError(409, 'Members may leave only while the roster is unlocked.')
+      await openCompetition(session, festival, record.eventId)
+      if (String(record.captainId) === req.user.id) {
+        throw httpError(409, 'Transfer the captaincy to another accepted member before leaving.')
+      }
+      record.memberIds = record.memberIds.filter((memberId) => String(memberId) !== req.user.id)
+      await record.save({ session })
+      return record
     })
-
-    return res.status(200).json({ message: `You left the team for ${result.eventCode}.` })
+    return res.status(200).json({ message: `You left team ${team.name} in ${team.eventCode}.` })
   } catch (error) {
     return next(error)
-  } finally {
-    await session.endSession()
   }
 }
 
 async function transferCaptaincy(req, res, next) {
-  const session = await mongoose.startSession()
-  let result
   try {
-    await session.withTransaction(async () => {
-      const { team, event } = await loadTeamContext(req.params.teamId, session)
-      assertTeamUnlocked(team)
-      const newCaptainId = String(req.body.memberId || '')
-      assertCaptainTransfer(team, req.user.id, newCaptainId)
-
-      const updated = await Team.findOneAndUpdate(
-        {
-          _id: team._id,
-          captainId: req.user.id,
-          lockedByRegistrationId: null,
-          'members.userId': newCaptainId,
-        },
-        { $set: { captainId: newCaptainId }, $inc: { revision: 1 } },
-        { new: true, session, runValidators: true }
-      )
-      if (!updated) throw httpError(409, 'The team changed before captaincy could be transferred.')
-      result = { eventCode: event.code, captainId: String(updated.captainId) }
+    const memberId = String(req.body.memberId || '')
+    const team = await withEntryTransaction(async ({ session, festival }) => {
+      const record = await Team.findById(req.params.teamId).session(session)
+      if (!record) throw httpError(404, 'Team not found.')
+      if (String(record.captainId) !== req.user.id) {
+        throw httpError(403, 'Only the captain may transfer the captaincy.')
+      }
+      if (record.locked) throw httpError(409, 'The captaincy is locked by this team entry.')
+      await openCompetition(session, festival, record.eventId)
+      if (memberId === req.user.id || !record.memberIds.some((item) => String(item) === memberId)) {
+        throw httpError(400, 'Choose another accepted member of this team as captain.')
+      }
+      record.captainId = memberId
+      await record.save({ session })
+      return record
     })
+    const [response] = await teamResponses([team])
+    return res.status(200).json({ message: `Captaincy of team ${team.name} transferred.`, team: response })
+  } catch (error) {
+    return next(error)
+  }
+}
 
+async function getReceivedInvitations(req, res, next) {
+  try {
+    const invitations = await Invitation.find({ recipientId: req.user.id })
+      .sort({ createdAt: -1, _id: -1 })
+      .lean()
     return res.status(200).json({
-      message: `Captaincy transferred for ${result.eventCode}.`,
-      captainId: result.captainId,
+      invitations: invitations.map(responseInvitation),
+      count: invitations.length,
     })
   } catch (error) {
     return next(error)
-  } finally {
-    await session.endSession()
+  }
+}
+
+async function getSentInvitations(req, res, next) {
+  try {
+    const invitations = await Invitation.find({ senderId: req.user.id })
+      .sort({ createdAt: -1, _id: -1 })
+      .lean()
+    return res.status(200).json({
+      invitations: invitations.map(responseInvitation),
+      count: invitations.length,
+    })
+  } catch (error) {
+    return next(error)
   }
 }
 
 module.exports = {
-  createTeam,
-  listMyTeams,
-  listMyInvitations,
-  listTeamInvitations,
-  sendInvitation,
+  formTeam,
+  getMyTeams,
+  inviteToTeam,
+  revokeInvitation,
   acceptInvitation,
   declineInvitation,
-  revokeInvitation,
   leaveTeam,
   transferCaptaincy,
+  getReceivedInvitations,
+  getSentInvitations,
 }

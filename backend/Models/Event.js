@@ -1,4 +1,3 @@
-
 const mongoose = require('mongoose')
 const { EVENT_FORMATS } = require('../utils/festivalRules')
 
@@ -22,8 +21,8 @@ const eventSchema = new mongoose.Schema({
   ownerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, immutable: true },
   published: { type: Boolean, default: false, required: true },
   registeredCount: { type: Number, default: 0, min: 0 },
-
-  // Task 3: Program allocation
+  // Task 3: program allocation. Null means published but unscheduled; an
+  // allocated event may move but cannot revert to unscheduled.
   allocation: { type: allocationSchema, default: null },
   allocationVersion: { type: Number, default: 0 },
   judgeIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],

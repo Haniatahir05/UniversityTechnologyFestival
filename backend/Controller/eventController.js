@@ -1,18 +1,19 @@
 const mongoose = require('mongoose')
+const Entry = require('../Models/Entry')
 const Event = require('../Models/Event')
 const Festival = require('../Models/Festival')
 const User = require('../Models/User')
-const Registration = require('../Models/Registration')
-const Team = require('../Models/Team')
 const { eventState, validateEvent } = require('../utils/festivalRules')
-const { compareWaitingEntries } = require('../utils/registrationPolicy')
-const { entryParticipantIds } = require('../utils/registrationSettlement')
+const { seatsRequired } = require('../utils/scheduleRules')
+const Venue = require('../Models/Venue')
 const { httpError } = require('../utils/httpError')
 
 const PAGE_SIZE = 6
 
-function responseEvent(event, clock) {
+function responseEvent(event, clock, stats = {}) {
   const owner = event.ownerId && typeof event.ownerId === 'object' ? event.ownerId : null
+  const occupancy = stats.occupancy ?? (event.registeredCount || 0)
+  const queueSize = stats.queueSize ?? 0
   return {
     id: String(event._id),
     code: event.code,
@@ -27,60 +28,48 @@ function responseEvent(event, clock) {
     organizerName: owner?.name || '',
     published: event.published,
     registeredCount: event.registeredCount || 0,
-    vacancies: Math.max(Number(event.capacity) - Number(event.registeredCount || 0), 0),
-    waitingCount: Number(event.waitingCount || 0),
-    registrationStatus: event.participantRegistration?.status || null,
-    registrationId: event.participantRegistration?.id || null,
-    registrationEntryType: event.participantRegistration?.entryType || null,
+    occupancy,
+    vacancies: Math.max(0, event.capacity - occupancy),
+    queueSize,
     state: eventState(event, clock),
+    allocation: event.allocation
+      ? {
+        venueId: String(event.allocation.venueId),
+        venueCode: event.allocation.venueCode,
+        day: event.allocation.day,
+        start: event.allocation.start,
+        end: event.allocation.end,
+      }
+      : null,
+    allocationVersion: event.allocationVersion || 0,
+    judgeIds: (event.judgeIds || []).map(String),
+    attendanceOpenedAt: event.attendanceOpenedAt || null,
+    attendanceFinalAt: event.attendanceFinalAt || null,
+    cancelledAt: event.cancelledAt || null,
+    firstResultsPublishedAt: event.firstResultsPublishedAt || null,
   }
 }
 
-async function addRegistrationMetrics(events, participantId = null) {
-  if (!events.length) return events
-  const eventIds = events.map((event) => event._id)
-  const waitingEntries = await Registration.find({ eventId: { $in: eventIds }, status: 'Waiting', active: true })
-    .select('eventId')
-    .lean()
-  const waitingCounts = new Map()
-  for (const entry of waitingEntries) {
-    const id = String(entry.eventId)
-    waitingCounts.set(id, (waitingCounts.get(id) || 0) + 1)
+// Occupancy, vacancies and queue size for a set of events, from entries.
+async function entryStatsByEvent(events) {
+  const stats = new Map(events.map((event) => [String(event._id), { occupancy: 0, queueSize: 0 }]))
+  if (!events.length) return stats
+  const rows = await Entry.aggregate([
+    { $match: { eventId: { $in: events.map((event) => event._id) }, status: { $in: ['confirmed', 'waiting'] } } },
+    { $group: { _id: { eventId: '$eventId', status: '$status' }, count: { $sum: 1 } } },
+  ])
+  for (const row of rows) {
+    const item = stats.get(String(row._id.eventId))
+    if (!item) continue
+    if (row._id.status === 'confirmed') item.occupancy = row.count
+    if (row._id.status === 'waiting') item.queueSize = row.count
   }
-
-  const participantEntries = participantId
-    ? await Registration.find({ eventId: { $in: eventIds }, $or: [{ participantIds: participantId }, { userId: participantId }] })
-      .sort({ submittedAt: -1, createdAt: -1, _id: -1 })
-      .lean()
-    : []
-  const latestByEvent = new Map()
-  for (const entry of participantEntries) {
-    const id = String(entry.eventId)
-    if (!latestByEvent.has(id)) latestByEvent.set(id, entry)
-  }
-
-  return events.map((event) => {
-    const registration = latestByEvent.get(String(event._id))
-    return {
-      ...event,
-      waitingCount: waitingCounts.get(String(event._id)) || 0,
-      participantRegistration: registration ? {
-        id: String(registration._id),
-        status: registration.status || 'Confirmed',
-        entryType: registration.entryType || (event.format === 'Workshop' ? 'WorkshopIndividual' : 'LegacyIndividual'),
-      } : null,
-    }
-  })
+  return stats
 }
 
-function ownedEventFilter(code, ownerId) {
-  return { code, ownerId }
-}
-
-function registrationConfirmedAt(entry) {
-  if (entry.confirmedAt) return entry.confirmedAt
-  if (entry.status === 'Confirmed' || entry.status === undefined) return entry.createdAt || null
-  return null
+async function withStats(events, clock) {
+  const stats = await entryStatsByEvent(events)
+  return events.map((event) => responseEvent(event, clock, stats.get(String(event._id))))
 }
 
 function codeOrder(a, b) {
@@ -115,14 +104,12 @@ async function getCatalog(req, res, next) {
     matching.sort((a, b) => {
       if (sort === 'fee') return (a.fee - b.fee) * (direction === 'desc' ? -1 : 1) || codeOrder(a, b)
       if (sort === 'closing') return a.closing.localeCompare(b.closing) * (direction === 'desc' ? -1 : 1) || codeOrder(a, b)
-      const stateOrder = { Open: 0, Closed: 1, Upcoming: 2 }
+      const stateOrder = { Open: 0, Closed: 1, Upcoming: 2, Cancelled: 3, Draft: 4 }
       return stateOrder[eventState(a, festival.clock)] - stateOrder[eventState(b, festival.clock)] || a.closing.localeCompare(b.closing) || codeOrder(a, b)
     })
 
     const count = matching.length
-    const pageRecords = matching.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
-    const enriched = await addRegistrationMetrics(pageRecords, req.user?.role === 'Participant' ? req.user.id : null)
-    const events = enriched.map((event) => responseEvent(event, festival.clock))
+    const events = await withStats(matching.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), festival.clock)
     return res.status(200).json({ events, count, page, pageSize: PAGE_SIZE, totalPages: Math.ceil(count / PAGE_SIZE), clock: festival.clock })
   } catch (error) {
     return next(error)
@@ -135,8 +122,7 @@ async function getDeadlines(req, res, next) {
     if (!festival) throw httpError(404, 'Festival has not been configured yet.')
     const events = await Event.find({ published: true, closing: { $gt: festival.clock } }).populate('ownerId', 'name').lean()
     events.sort((a, b) => a.closing.localeCompare(b.closing) || codeOrder(a, b))
-    const enriched = await addRegistrationMetrics(events.slice(0, 3), req.user?.role === 'Participant' ? req.user.id : null)
-    return res.status(200).json({ events: enriched.map((event) => responseEvent(event, festival.clock)), clock: festival.clock })
+    return res.status(200).json({ events: await withStats(events.slice(0, 3), festival.clock), clock: festival.clock })
   } catch (error) {
     return next(error)
   }
@@ -153,8 +139,8 @@ async function getEvent(req, res, next) {
     if (!event.published && req.user?.role !== 'Admin' && String(event.ownerId?._id || event.ownerId) !== req.user?.id) {
       throw httpError(404, 'Event not found.')
     }
-    const [enriched] = await addRegistrationMetrics([event], req.user?.role === 'Participant' ? req.user.id : null)
-    return res.status(200).json({ event: responseEvent(enriched, festival.clock), clock: festival.clock })
+    const [response] = await withStats([event], festival.clock)
+    return res.status(200).json({ event: response, clock: festival.clock })
   } catch (error) {
     return next(error)
   }
@@ -168,7 +154,7 @@ async function getOwnedEvents(req, res, next) {
     const events = await Event.find({ ownerId: req.user.id }).populate('ownerId', 'name').lean()
     const matching = events.filter((event) => !search || event.title.toLocaleLowerCase().includes(search) || event.code.toLocaleLowerCase().includes(search))
     matching.sort((a, b) => a.code.localeCompare(b.code, 'en', { sensitivity: 'base' }))
-    return res.status(200).json({ events: matching.map((event) => responseEvent(event, festival.clock)), count: matching.length, clock: festival.clock })
+    return res.status(200).json({ events: await withStats(matching, festival.clock), count: matching.length, clock: festival.clock })
   } catch (error) {
     return next(error)
   }
@@ -183,130 +169,8 @@ async function getAdminEvents(req, res, next) {
     const events = await Event.find().populate('ownerId', 'name').lean()
     events.sort((a, b) => a.code.localeCompare(b.code, 'en', { sensitivity: 'base' }))
     const count = events.length
-    const items = events.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map((event) => responseEvent(event, festival.clock))
+    const items = await withStats(events.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), festival.clock)
     return res.status(200).json({ events: items, count, page, pageSize: PAGE_SIZE, totalPages: Math.ceil(count / PAGE_SIZE), clock: festival.clock })
-  } catch (error) {
-    return next(error)
-  }
-}
-
-async function getOwnedEventRegistrations(req, res, next) {
-  try {
-    const code = String(req.params.code).trim().toUpperCase()
-    const [event, festival] = await Promise.all([
-      Event.findOne(ownedEventFilter(code, req.user.id)).lean(),
-      Festival.findOne({ profileId: 'P20' }).lean(),
-    ])
-    if (!event) throw httpError(404, 'Owned event not found.')
-    if (!festival) throw httpError(404, 'Festival has not been configured yet.')
-
-    const [registrations, teams] = await Promise.all([
-      Registration.find({ eventId: event._id }).sort({ submittedAt: 1, _id: 1 }).lean(),
-      Team.find({ eventId: event._id }).select('captainId members').lean(),
-    ])
-    const participantIds = [...new Set(registrations.flatMap(entryParticipantIds))]
-    const users = await User.find({ _id: { $in: participantIds } })
-      .select('name email university division')
-      .lean()
-    const usersById = new Map(users.map((user) => [String(user._id), user]))
-    const teamsById = new Map(teams.map((team) => [String(team._id), team]))
-
-    const confirmedRegistrations = await Registration.find({
-      $and: [
-        { $or: [{ participantIds: { $in: participantIds } }, { userId: { $in: participantIds } }] },
-        { $or: [{ status: 'Confirmed' }, { status: { $exists: false } }] },
-      ],
-    }).lean()
-    const confirmedCounts = new Map()
-    for (const entry of confirmedRegistrations) {
-      for (const id of entryParticipantIds(entry)) {
-        confirmedCounts.set(id, (confirmedCounts.get(id) || 0) + 1)
-      }
-    }
-
-    function rosterFor(entry) {
-      const snapshots = entry.originalRoster?.length
-        ? entry.originalRoster
-        : entryParticipantIds(entry).map((userId) => ({ userId }))
-      return snapshots.map((snapshot) => {
-        const userId = String(snapshot.userId)
-        const user = usersById.get(userId)
-        return {
-          userId,
-          name: snapshot.name || user?.name || '',
-          email: snapshot.email || user?.email || '',
-          university: user?.university || '',
-          division: snapshot.division || user?.division || null,
-        }
-      })
-    }
-
-    function responseRegistration(entry) {
-      const team = entry.teamId ? teamsById.get(String(entry.teamId)) : null
-      const roster = rosterFor(entry)
-      const captainSnapshot = entry.originalCaptain
-      const captainId = captainSnapshot?.userId || team?.captainId || null
-      const captainMember = captainId && roster.find((member) => member.userId === String(captainId))
-      const captainUser = captainId && usersById.get(String(captainId))
-      const blockers = []
-      if ((entry.status === 'Waiting') && Number(event.registeredCount) >= Number(event.capacity)) {
-        blockers.push({ type: 'Capacity', message: 'The event has no vacant capacity.' })
-      }
-      if (entry.status === 'Waiting') {
-        for (const member of roster) {
-          const count = Number(confirmedCounts.get(member.userId) || 0)
-          if (count >= 4) blockers.push({
-            type: 'ParticipantLimit',
-            participant: { userId: member.userId, name: member.name, email: member.email },
-            confirmedEntryCount: count,
-            message: 'This participant has reached the four-confirmed-entry limit.',
-          })
-        }
-      }
-
-      return {
-        id: String(entry._id),
-        eventCode: entry.eventCode || event.code,
-        entryType: entry.entryType || (event.format === 'Workshop' ? 'WorkshopIndividual' : 'LegacyIndividual'),
-        status: entry.status || 'Confirmed',
-        active: entry.active !== false && ['Confirmed', 'Waiting'].includes(entry.status || 'Confirmed'),
-        submittedAt: entry.submittedAt || entry.createdAt,
-        confirmedAt: registrationConfirmedAt(entry),
-        withdrawnAt: entry.withdrawnAt || null,
-        expiredAt: entry.expiredAt || null,
-        withdrawalReason: entry.withdrawalReason || '',
-        divisionAtSubmission: entry.divisionAtSubmission || null,
-        teamId: entry.teamId ? String(entry.teamId) : null,
-        captain: captainId ? {
-          userId: String(captainId),
-          name: captainSnapshot?.name || captainMember?.name || captainUser?.name || '',
-          email: captainSnapshot?.email || captainMember?.email || captainUser?.email || '',
-        } : null,
-        roster,
-        blockingReasons: blockers,
-      }
-    }
-
-    const waitingEntries = registrations
-      .filter((entry) => entry.status === 'Waiting' && entry.active !== false)
-      .sort(compareWaitingEntries)
-      .map(responseRegistration)
-
-    return res.status(200).json({
-      event: {
-        code: event.code,
-        title: event.title,
-        format: event.format,
-        capacity: event.capacity,
-        occupancy: Number(event.registeredCount) || 0,
-        vacancies: Math.max(Number(event.capacity) - (Number(event.registeredCount) || 0), 0),
-        fee: event.fee,
-      },
-      registrations: registrations.map(responseRegistration),
-      waitingQueue: waitingEntries,
-      waitingCount: waitingEntries.length,
-      clock: festival.clock,
-    })
   } catch (error) {
     return next(error)
   }
@@ -355,7 +219,8 @@ async function createEvent(req, res, next) {
       currentClock = festival.clock
     })
     const event = await Event.findById(createdId).populate('ownerId', 'name').lean()
-    return res.status(201).json({ message: 'Draft event created.', event: responseEvent(event, currentClock) })
+    const [response] = await withStats([event], currentClock)
+    return res.status(201).json({ message: 'Draft event created.', event: response })
   } catch (error) {
     if (error.code === 11000) return next(httpError(409, `Event code ${req.body.code} is already in use.`))
     return next(error)
@@ -377,6 +242,7 @@ async function updateEvent(req, res, next) {
         throw httpError(400, 'Event codes are immutable and cannot be changed.')
       }
       if (Object.hasOwn(req.body, 'published')) throw httpError(400, 'Use Publish or Unpublish to change event publication.')
+      if (current.cancelledAt) throw httpError(409, 'A cancelled event cannot be edited or reopened.')
 
       const festival = await Festival.findOne({ profileId: 'P20' }).session(session)
       if (!festival) throw httpError(409, 'The festival is not configured.')
@@ -401,6 +267,12 @@ async function updateEvent(req, res, next) {
       const allEvents = await Event.find().session(session).lean()
       const validationError = validateEvent(candidate, festival, allEvents, current._id)
       if (validationError) throw httpError(400, validationError)
+      if (current.allocation) {
+        const venue = await Venue.findById(current.allocation.venueId).session(session).lean()
+        if (venue && seatsRequired(candidate) > venue.seats) {
+          throw httpError(409, `This change would break the existing allocation: ${venue.code} has ${venue.seats} seats and the event would need ${seatsRequired(candidate)}.`)
+        }
+      }
       current.set({
         title: candidate.title,
         description: candidate.description,
@@ -418,7 +290,8 @@ async function updateEvent(req, res, next) {
       Event.findById(updatedId).populate('ownerId', 'name').lean(),
       Festival.findOne({ profileId: 'P20' }).lean(),
     ])
-    return res.status(200).json({ message: 'Event saved.', event: responseEvent(event, festival.clock) })
+    const [response] = await withStats([event], festival.clock)
+    return res.status(200).json({ message: 'Event saved.', event: response })
   } catch (error) {
     return next(error)
   } finally {
@@ -436,6 +309,7 @@ async function setPublication(req, res, next) {
       const event = await Event.findOne({ code }).session(session)
       if (!event) throw httpError(404, 'Event not found.')
       if (event.ownerId.toString() !== req.user.id) throw httpError(403, 'Only the event owner can publish or unpublish this record.')
+      if (event.cancelledAt) throw httpError(409, 'A cancelled event cannot be reopened.')
 
       const festival = await Festival.findOne({ profileId: 'P20' }).session(session)
       if (!festival) throw httpError(409, 'The festival is not configured.')
@@ -466,7 +340,8 @@ async function setPublication(req, res, next) {
       Event.findById(changedId).populate('ownerId', 'name').lean(),
       Festival.findOne({ profileId: 'P20' }).lean(),
     ])
-    return res.status(200).json({ message: event.published ? 'Event published.' : 'Event unpublished.', event: responseEvent(event, festival.clock) })
+    const [response] = await withStats([event], festival.clock)
+    return res.status(200).json({ message: event.published ? 'Event published.' : 'Event unpublished.', event: response })
   } catch (error) {
     return next(error)
   } finally {
@@ -474,4 +349,4 @@ async function setPublication(req, res, next) {
   }
 }
 
-module.exports = { ownedEventFilter, registrationConfirmedAt, getCatalog, getDeadlines, getEvent, getOwnedEvents, getAdminEvents, getOwnedEventStats, getOwnedEventRegistrations, createEvent, updateEvent, setPublication }
+module.exports = { getCatalog, getDeadlines, getEvent, getOwnedEvents, getAdminEvents, getOwnedEventStats, createEvent, updateEvent, setPublication }
